@@ -1,0 +1,6 @@
+{
+  "name": "DineFlow",
+  "description": "Multi-restaurant QR code ordering, kitchen display, billing, GST invoicing, and payment SaaS platform for India, UAE, Saudi Arabia, and global hospitality teams.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
