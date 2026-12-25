@@ -1249,7 +1249,7 @@ export function AdminBackupCenter({
           <div>
             <h2 className="text-base font-semibold text-slate-900">Disaster Recovery Documentation</h2>
             <p className="text-slate-500 mt-0.5">
-              Architecture, key management, offline SQLite recovery, and Cloud Firestore point-in-time recovery steps.
+              Architecture, key management, offline SQLite recovery, and PostgreSQL backup &amp; recovery steps.
             </p>
           </div>
           <div className="space-y-2 border-t border-slate-100 pt-4">
@@ -1269,12 +1269,12 @@ export function AdminBackupCenter({
             </ol>
           </div>
           <div className="space-y-2 border-t border-slate-100 pt-4">
-            <h3 className="text-sm font-semibold text-slate-900">3. Database-Native SQLite &amp; Firestore Point-in-Time Recovery (PITR)</h3>
+            <h3 className="text-sm font-semibold text-slate-900">3. Database-Native SQLite &amp; PostgreSQL Recovery</h3>
             <p>
               <strong>Local SQLite:</strong> Use <em>SQLite Snapshot</em> to export a transactionally consistent copy via <span className="font-mono text-slate-900">VACUUM INTO</span> while the app stays online. To recover offline, stop the server, replace <span className="font-mono text-slate-900">data/dineflow.sqlite</span> with the verified snapshot, remove stale <span className="font-mono text-slate-900">-wal/-shm</span> files, run <span className="font-mono text-slate-900">PRAGMA integrity_check;</span>, and restart.
             </p>
             <p>
-              <strong>Cloud Firestore:</strong> Enable native Point-in-Time Recovery (PITR) and scheduled exports in the Google Cloud Console for database <span className="font-mono text-slate-900">ai-studio-f487b690-2dec-4b88-9c70-20f07c63a922</span>. Firestore native PITR lets you read or export any state from the past 7 days without risking accidental overwrites of live documents.
+              <strong>PostgreSQL:</strong> When <span className="font-mono text-slate-900">DATABASE_URL</span> is configured, enable automated daily backups and Point-in-Time Recovery (PITR) on your PostgreSQL provider (Neon, Supabase, Railway, Render, or self-hosted <span className="font-mono text-slate-900">pg_dump</span> / WAL archiving).
             </p>
           </div>
         </section>

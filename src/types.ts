@@ -195,6 +195,8 @@ export interface OrderRecord {
   customerId: string;
   customerName: string;
   customerPhone?: string;
+  whatsappUpdatesConsent?: boolean;
+  whatsappConsentAt?: string;
   status: OrderStatus;
   paymentStatus: PaymentStatus;
   paymentMethod?: string;

@@ -8,4 +8,8 @@ coverage/
 !.env.example
 data/
 backups-vault/
-
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.enc
+.vault-key

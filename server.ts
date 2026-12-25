@@ -54,6 +54,15 @@ import {
   replaceLocalCollection,
   upsertLocalDoc,
 } from './server/localDb.ts';
+import { closePostgresPool } from './src/db/index.ts';
+import {
+  deletePgDoc,
+  ensurePostgresSchema,
+  getPostgresStatus,
+  isPostgresConfigured,
+  syncOrderToPostgres,
+  upsertPgDoc,
+} from './server/postgresStore.ts';
 import {
   AI_AGENT_REGISTRY,
   checkAiRateLimit,
@@ -319,6 +328,8 @@ const liveOrderSchema = z.object({
   customerId: z.string().min(1).max(128),
   customerName: z.string().min(1).max(80),
   customerPhone: z.string().max(32).optional(),
+  whatsappUpdatesConsent: z.boolean().optional(),
+  whatsappConsentAt: z.string().max(48).optional(),
   status: orderStatusEnum,
   paymentStatus: z.enum(['unpaid', 'partial', 'paid', 'refunded']).default('unpaid'),
   items: z.array(orderItemSchema).min(1).max(40),
@@ -498,7 +509,11 @@ const MAX_LIVE_ORDERS_PER_TENANT = 120;
 const MAX_NOTIFICATIONS_PER_TENANT = 200;
 
 // Hydrate live orders and notifications from local SQLite database
-(function hydrateLiveStateFromLocalDb() {
+function hydrateLiveStateFromLocalDb(): void {
+  liveOrdersByRestaurant.clear();
+  notificationsByRestaurant.clear();
+  dedupeKeysByRestaurant.clear();
+
   const savedOrders = listLocalDocs<LiveOrderPayload>('orders');
   for (const ord of savedOrders) {
     if (!ord?.restaurantId || !ord?.id) continue;
@@ -523,7 +538,8 @@ const MAX_NOTIFICATIONS_PER_TENANT = 200;
     }
     seen.add(n.dedupeKey);
   }
-})();
+}
+hydrateLiveStateFromLocalDb();
 
 function broadcastOrderEvent(
   restaurantId: string,
@@ -690,6 +706,10 @@ app.post('/api/orders/live', (req, res) => {
   const next = [order, ...existing.filter((o) => o.id !== order.id)].slice(0, MAX_LIVE_ORDERS_PER_TENANT);
   liveOrdersByRestaurant.set(order.restaurantId, next);
   upsertLocalDoc('orders', order.id, order);
+  if (isPostgresConfigured()) {
+    void upsertPgDoc('orders', order.id, order);
+    void syncOrderToPostgres(order);
+  }
   broadcastOrderEvent(order.restaurantId, 'order:created', order);
   if (!alreadyExists) {
     if (isQrOrKiosk) {
@@ -999,6 +1019,10 @@ function executeOrderTransition(req: Request, res: Response, forcedNextStatus?: 
   next[idx] = updated;
   liveOrdersByRestaurant.set(restaurantId, next);
   upsertLocalDoc('orders', updated.id, updated);
+  if (isPostgresConfigured()) {
+    void upsertPgDoc('orders', updated.id, updated);
+    void syncOrderToPostgres(updated);
+  }
   broadcastOrderEvent(restaurantId, 'order:updated', updated);
   routeOrderTransitionNotifications(restaurantId, current.status, updated);
 
@@ -1130,6 +1154,10 @@ app.patch('/api/orders/live/:orderId', (req, res) => {
   }
 
   upsertLocalDoc('orders', updated.id, updated);
+  if (isPostgresConfigured()) {
+    void upsertPgDoc('orders', updated.id, updated);
+    void syncOrderToPostgres(updated);
+  }
   broadcastOrderEvent(restaurantId, 'order:updated', updated);
   routeOrderTransitionNotifications(restaurantId, prevStatus, updated);
 
@@ -1326,6 +1354,37 @@ app.post('/api/ai/recommendations', async (req, res) => {
   const parsed = recSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid recommendation payload.' });
+    return;
+  }
+  const hasGeminiKey = Boolean(process.env.GEMINI_API_KEY?.trim());
+  if (!hasGeminiKey) {
+    const cartLower = new Set(parsed.data.cartNames.map((n) => n.toLowerCase()));
+    const pastLower = new Set((parsed.data.previousOrders || []).map((n) => n.toLowerCase()));
+    const candidates = parsed.data.menu
+      .filter((item) => !cartLower.has(item.name.toLowerCase()))
+      .filter((item) => (parsed.data.vegOnly ? item.isVeg : true))
+      .sort((a, b) => {
+        const aBoost = pastLower.has(a.name.toLowerCase()) ? 1 : 0;
+        const bBoost = pastLower.has(b.name.toLowerCase()) ? 1 : 0;
+        return bBoost - aBoost || a.price - b.price;
+      })
+      .slice(0, 3);
+    res.json({
+      headline:
+        parsed.data.mode === 'upsell' ? 'Popular Pairings From This Menu' : 'Chef Picks From This Menu',
+      recommendations: candidates.map((item) => ({
+        productId: item.id,
+        name: item.name,
+        reason:
+          parsed.data.mode === 'upsell'
+            ? `Pairs well with your current selection (${item.isVeg ? 'Veg' : 'Non-Veg'}).`
+            : pastLower.has(item.name.toLowerCase())
+              ? 'Previously ordered at this restaurant.'
+              : `Popular ${item.isVeg ? 'vegetarian' : 'signature'} option on the menu.`,
+        tag: pastLower.has(item.name.toLowerCase()) ? 'Reorder' : item.isVeg ? 'Veg Pick' : 'Popular',
+      })),
+      providerMode: 'local_analytics',
+    });
     return;
   }
   try {
@@ -2055,31 +2114,37 @@ const splitSettleSchema = z.object({
 
 app.post('/api/payments/split-settle', (req, res) => {
   const authHeader = req.headers.authorization;
-  if (authHeader?.startsWith('Bearer ')) {
-    const uid = verifyRbacToken(authHeader.slice(7).trim());
-    const session = uid ? resolveEffectiveSession(uid) : null;
-    if (!session || !session.user.active) {
-      res.status(401).json({ error: 'Invalid or deactivated user session.' });
-      return;
-    }
-    if (!checkPermission(session, 'payments', 'create')) {
-      logAccessAudit({
-        actorUserId: session.user.id,
-        actorEmail: session.user.email,
-        actorRole: session.roles[0]?.name || 'User',
-        restaurantId: String(req.body?.restaurantId || 'global'),
-        action: 'access_denied',
-        targetType: 'access_denied',
-        targetId: String(req.body?.orderId || 'settlement'),
-        summary: 'Blocked POST /api/payments/split-settle (requires payments:create).',
-      });
-      res.status(403).json({ error: 'Access denied: missing permission payments:create.' });
-      return;
-    }
+  if (!authHeader?.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Authentication required to record payment settlements.' });
+    return;
+  }
+  const uid = verifyRbacToken(authHeader.slice(7).trim());
+  const session = uid ? resolveEffectiveSession(uid) : null;
+  if (!session || !session.user.active) {
+    res.status(401).json({ error: 'Invalid or deactivated user session.' });
+    return;
   }
   const parsed = splitSettleSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid split settlement payload.' });
+    return;
+  }
+  if (!canAccessRestaurant(session, parsed.data.restaurantId)) {
+    res.status(403).json({ error: 'Access denied for this restaurant.' });
+    return;
+  }
+  if (!checkPermission(session, 'payments', 'create')) {
+    logAccessAudit({
+      actorUserId: session.user.id,
+      actorEmail: session.user.email,
+      actorRole: session.roles[0]?.name || 'User',
+      restaurantId: parsed.data.restaurantId,
+      action: 'access_denied',
+      targetType: 'access_denied',
+      targetId: parsed.data.orderId,
+      summary: 'Blocked POST /api/payments/split-settle (requires payments:create).',
+    });
+    res.status(403).json({ error: 'Access denied: missing permission payments:create.' });
     return;
   }
   const { billTotal, tipAmount, loyaltyDiscount, legs } = parsed.data;
@@ -2520,6 +2585,38 @@ app.post('/api/rbac/hydrate', requireRbac('permission_management', 'edit'), (req
   res.json(summary);
 });
 
+// ---------- Database Status & PostgreSQL Admin Init API ----------
+app.get('/api/db/status', async (_req, res) => {
+  try {
+    const pgStatus = await getPostgresStatus();
+    res.json(pgStatus);
+  } catch (err) {
+    console.error('[postgres] Status endpoint error:', err);
+    res.status(500).json({ error: 'Unable to check database status.' });
+  }
+});
+
+app.post('/api/db/postgres/init', (req, res) => {
+  const session = requireLocalDbAuth(req, res);
+  if (!session) return;
+  if (!session.isSuperAdmin) {
+    res.status(403).json({ error: 'Only Admin can initialize PostgreSQL tables.' });
+    return;
+  }
+  if (!isPostgresConfigured()) {
+    res.status(400).json({ error: 'PostgreSQL DATABASE_URL is not configured.' });
+    return;
+  }
+  ensurePostgresSchema()
+    .then(() => {
+      res.json({ ok: true });
+    })
+    .catch((err) => {
+      console.error('[postgres] Admin schema init failed:', err);
+      res.status(500).json({ error: 'Failed to initialize PostgreSQL schema.' });
+    });
+});
+
 // ---------- Local SQLite Database REST API ----------
 app.get('/api/local-db/status', (_req, res) => {
   res.json(getLocalDbStats());
@@ -2607,6 +2704,9 @@ app.put('/api/local-db/doc/:collection/:docId', (req, res) => {
     res.status(500).json({ error: 'Failed to write document to local database.' });
     return;
   }
+  if (isPostgresConfigured()) {
+    void upsertPgDoc(collection, docId, parsed.data.data);
+  }
   res.json({ ok: true, collection, docId });
 });
 
@@ -2624,6 +2724,9 @@ app.delete('/api/local-db/doc/:collection/:docId', (req, res) => {
     return;
   }
   const ok = deleteLocalDoc(collection, docId);
+  if (ok && isPostgresConfigured()) {
+    void deletePgDoc(collection, docId);
+  }
   res.json({ ok });
 });
 
@@ -3301,6 +3404,7 @@ app.post('/api/local-db/restore', (req, res) => {
     res.status(result.status === 'rolled_back' ? 500 : 400).json(result);
     return;
   }
+  hydrateLiveStateFromLocalDb();
   res.json(result);
 });
 
@@ -3357,11 +3461,15 @@ async function startServer() {
   if (!isProduction) {
     let viteMiddleware: express.RequestHandler | null = null;
     let viteError: Error | null = null;
-    const hmrDisabled = process.env.DISABLE_HMR === 'true';
+    const hmrDisabled = process.env.ENABLE_HMR !== 'true';
+    if (hmrDisabled) {
+      process.env.DISABLE_HMR = 'true';
+    }
     const viteReady = createViteServer({
       server: {
         middlewareMode: true,
         hmr: hmrDisabled ? false : undefined,
+        ws: hmrDisabled ? false : undefined,
         watch: hmrDisabled ? null : undefined,
       },
       appType: 'spa',
@@ -3387,6 +3495,25 @@ async function startServer() {
         res.status(500).send(`Vite middleware failed: ${viteError.message}`);
         return;
       }
+      if (hmrDisabled && req.path === '/@vite/client' && viteInstance) {
+        try {
+          const transformed = await viteInstance.transformRequest('/@vite/client');
+          if (transformed?.code) {
+            const patched = transformed.code.replace(
+              'transport.connect(createHMRHandler(handleMessage));',
+              '/* HMR WebSocket disabled when middlewareMode runs without an attached WS server */',
+            );
+            res
+              .status(200)
+              .setHeader('Content-Type', 'application/javascript; charset=utf-8')
+              .setHeader('Cache-Control', 'no-cache')
+              .send(patched);
+            return;
+          }
+        } catch {
+          // Fall through to default Vite middleware on unexpected transform failure
+        }
+      }
       if (viteMiddleware) {
         viteMiddleware(req, res, next);
         return;
@@ -3411,6 +3538,7 @@ async function startServer() {
 
   const shutdown = () => {
     closeLocalDb();
+    void closePostgresPool();
     server.close(() => {
       if (viteInstance) {
         viteInstance.close().finally(() => process.exit(0));

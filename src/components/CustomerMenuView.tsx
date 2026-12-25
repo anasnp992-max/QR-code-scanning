@@ -1,15 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
+  ArrowRight,
   BellRing,
   CheckCircle2,
   ChefHat,
   Clock,
+  MessageCircle,
   Mic,
   Minus,
   PackageCheck,
+  Phone,
   Plus,
   Search,
   ShoppingBag,
+  User,
   X,
 } from 'lucide-react';
 import type {
@@ -48,6 +53,9 @@ interface CustomerMenuViewProps {
   onSubmitCustomerOrder: (params: {
     cart: CartItem[];
     customerName: string;
+    customerPhone?: string;
+    whatsappUpdatesConsent?: boolean;
+    whatsappConsentAt?: string;
     cookingNotes: string;
     priority?: OrderRecord['priority'];
     scheduledFor?: string;
@@ -112,6 +120,7 @@ export function CustomerMenuView({
 
   const [cart, setCart] = useState<CartItem[]>([]);
   const [showCart, setShowCart] = useState(false);
+  const [checkoutStep, setCheckoutStep] = useState<'cart' | 'checkout' | 'confirmed'>('cart');
   const [guestName, setGuestName] = useState(() => {
     try {
       return localStorage.getItem('dineflow_guest_name') || '';
@@ -119,6 +128,16 @@ export function CustomerMenuView({
       return '';
     }
   });
+  const [guestPhone, setGuestPhone] = useState(() => {
+    try {
+      return localStorage.getItem('dineflow_guest_phone') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [whatsappConsent, setWhatsappConsent] = useState(false);
+  const [checkoutErrors, setCheckoutErrors] = useState<{ name?: string; phone?: string }>({});
+  const [confirmedOrder, setConfirmedOrder] = useState<OrderRecord | null>(null);
   const [cookingNotes, setCookingNotes] = useState('');
   const [placing, setPlacing] = useState(false);
   const [placedOrderId, setPlacedOrderId] = useState<string | null>(null);
@@ -141,9 +160,43 @@ export function CustomerMenuView({
 
   const handleSetGuestName = (nextName: string) => {
     setGuestName(nextName);
+    setCheckoutErrors((prev) => (prev.name ? { ...prev, name: undefined } : prev));
     try {
       if (nextName.trim()) localStorage.setItem('dineflow_guest_name', nextName.trim());
     } catch {}
+  };
+
+  const handleSetGuestPhone = (nextPhone: string) => {
+    setGuestPhone(nextPhone);
+    setCheckoutErrors((prev) => (prev.phone ? { ...prev, phone: undefined } : prev));
+    try {
+      if (nextPhone.trim()) localStorage.setItem('dineflow_guest_phone', nextPhone.trim());
+    } catch {}
+  };
+
+  const openCartDrawer = (step: 'cart' | 'checkout' = 'cart') => {
+    setCheckoutErrors({});
+    setCheckoutStep(step);
+    setShowCart(true);
+  };
+
+  const validateCheckoutFields = (): boolean => {
+    const errors: { name?: string; phone?: string } = {};
+    const trimmedName = guestName.trim();
+    const trimmedPhone = guestPhone.trim();
+    const digitsOnly = trimmedPhone.replace(/\D/g, '');
+    if (trimmedName.length < 2) {
+      errors.name = 'Please enter your full name (at least 2 characters).';
+    } else if (trimmedName.length > 80) {
+      errors.name = 'Name must be 80 characters or fewer.';
+    }
+    if (!trimmedPhone) {
+      errors.phone = 'Please enter your mobile number.';
+    } else if (!/^[+\d\s\-()]+$/.test(trimmedPhone) || digitsOnly.length < 7 || digitsOnly.length > 15) {
+      errors.phone = 'Enter a valid mobile number (7–15 digits).';
+    }
+    setCheckoutErrors(errors);
+    return Object.keys(errors).length === 0;
   };
 
   useEffect(() => {
@@ -544,15 +597,22 @@ export function CustomerMenuView({
 
   const handleCheckout = async () => {
     if (!cart.length || !table.qrActive) return;
+    if (!validateCheckoutFields()) return;
     setPlacing(true);
     try {
       if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
         Notification.requestPermission().catch(() => {});
       }
+      const trimmedName = guestName.trim();
+      const trimmedPhone = guestPhone.trim();
+      const consentTimestamp = whatsappConsent ? new Date().toISOString() : undefined;
       const effectivePriority = scheduledFor ? 'scheduled' : orderPriority;
       const createdOrder = onSubmitCustomerOrder({
         cart,
-        customerName: guestName.trim() || `Table ${table.tableNumber} Guest`,
+        customerName: trimmedName,
+        customerPhone: trimmedPhone,
+        whatsappUpdatesConsent: whatsappConsent,
+        whatsappConsentAt: consentTimestamp,
         cookingNotes: cookingNotes.trim(),
         priority: effectivePriority,
         scheduledFor: scheduledFor || undefined,
@@ -562,6 +622,7 @@ export function CustomerMenuView({
         discountAmount: discountAmount > 0 ? discountAmount : undefined,
       });
       setPlacedOrderId(createdOrder.id);
+      setConfirmedOrder(createdOrder);
       setCart([]);
       setUpsells([]);
       setGroupParticipants([]);
@@ -570,9 +631,10 @@ export function CustomerMenuView({
       setAppliedCoupon(null);
       setCouponInput('');
       setCouponMessage('');
-      setShowCart(false);
       setCookingNotes('');
-      setToast(`Order ${createdOrder.orderNumber} sent to Kitchen & Waiter live!`);
+      setCheckoutErrors({});
+      setCheckoutStep('confirmed');
+      setToast(`Order ${createdOrder.orderNumber} confirmed and sent to your waiter!`);
     } catch (error) {
       setToast(error instanceof Error ? error.message : 'Unable to submit order.');
     } finally {
@@ -706,6 +768,19 @@ export function CustomerMenuView({
                   {trackedOrder.orderNumber} · Table {trackedOrder.tableNumber} ·{' '}
                   {ORDER_STATUS_META[trackedOrder.status].label}
                 </h2>
+                {(trackedOrder.customerPhone || trackedOrder.whatsappUpdatesConsent) && (
+                  <p className="text-xs text-slate-500 mt-0.5 flex items-center gap-1.5 flex-wrap">
+                    <span>{trackedOrder.customerName}</span>
+                    {trackedOrder.customerPhone && (
+                      <span className="font-mono">· {trackedOrder.customerPhone}</span>
+                    )}
+                    {trackedOrder.whatsappUpdatesConsent && (
+                      <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
+                        · <MessageCircle className="w-3 h-3" /> WhatsApp updates enabled
+                      </span>
+                    )}
+                  </p>
+                )}
               </div>
               <div className="flex flex-wrap items-center gap-2 text-xs">
                 <span className="font-mono font-semibold text-slate-900">
@@ -858,7 +933,7 @@ export function CustomerMenuView({
             if (p) quickAddProduct(p, e.quantity, e.note || `For ${e.participantName}`);
           });
           setGroupParticipants(Array.from(new Set(entries.map((e) => e.participantName))));
-          setShowCart(true);
+          openCartDrawer('cart');
         }}
       />
 
@@ -1015,7 +1090,7 @@ export function CustomerMenuView({
         {totalCount > 0 ? (
           <button
             type="button"
-            onClick={() => setShowCart(true)}
+            onClick={() => openCartDrawer('cart')}
             className="flex-1 h-13 px-5 bg-slate-900 text-white rounded-xl shadow-xl flex items-center justify-between hover:bg-slate-800 transition-colors"
           >
             <span className="flex items-center gap-2.5 text-sm font-semibold">
@@ -1023,7 +1098,7 @@ export function CustomerMenuView({
               {totalCount} {totalCount === 1 ? 'item' : 'items'} · Table {table.tableNumber}
             </span>
             <span className="text-sm font-mono font-bold tabular-nums">
-              {formatMoney(tax.totalAmount, restaurant.currency)} · View Cart →
+              {formatMoney(tax.totalAmount, restaurant.currency)} · Checkout →
             </span>
           </button>
         ) : (
@@ -1154,226 +1229,546 @@ export function CustomerMenuView({
         </div>
       )}
 
-      {/* Cart & Checkout Drawer */}
+      {/* Cart, Checkout & Confirmation Drawer */}
       {showCart && (
         <div className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
-          <div className="bg-white rounded-t-3xl sm:rounded-2xl max-w-lg w-full p-5 space-y-4 max-h-[90vh] overflow-y-auto">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-              <div>
-                <h2 className="text-lg font-bold text-slate-900">Your Table Order</h2>
-                <p className="text-xs text-slate-500">
-                  {restaurant.name} · Table {table.tableNumber}
-                </p>
+          <div className="bg-white rounded-t-3xl sm:rounded-2xl max-w-lg w-full p-5 space-y-4 max-h-[92vh] overflow-y-auto">
+            {/* Drawer Header & Step Indicator */}
+            <div className="space-y-3 border-b border-slate-100 pb-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  {checkoutStep === 'checkout' && (
+                    <button
+                      type="button"
+                      onClick={() => setCheckoutStep('cart')}
+                      className="p-1.5 -ml-1.5 text-slate-600 hover:bg-slate-100 rounded-lg"
+                      aria-label="Back to cart"
+                    >
+                      <ArrowLeft className="w-4 h-4" />
+                    </button>
+                  )}
+                  <div>
+                    <h2 className="text-lg font-bold text-slate-900">
+                      {checkoutStep === 'cart'
+                        ? 'Your Table Order'
+                        : checkoutStep === 'checkout'
+                          ? 'Checkout Details'
+                          : 'Order Confirmed'}
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                      {restaurant.name} · Table {table.tableNumber}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowCart(false);
+                    if (checkoutStep === 'confirmed') setCheckoutStep('cart');
+                  }}
+                  className="p-1 text-slate-400 hover:text-slate-700"
+                  aria-label="Close drawer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
               </div>
-              <button type="button" onClick={() => setShowCart(false)} className="text-slate-400">
-                <X className="w-5 h-5" />
-              </button>
+
+              <div className="grid grid-cols-3 gap-2 text-[11px] font-medium">
+                {[
+                  { id: 'cart', label: '1. Cart' },
+                  { id: 'checkout', label: '2. Checkout' },
+                  { id: 'confirmed', label: '3. Confirmed' },
+                ].map((step, idx) => {
+                  const activeIdx = checkoutStep === 'cart' ? 0 : checkoutStep === 'checkout' ? 1 : 2;
+                  const isDone = activeIdx >= idx;
+                  return (
+                    <div key={step.id} className="space-y-1">
+                      <div
+                        className={`h-1 rounded-full transition-colors ${
+                          isDone
+                            ? checkoutStep === 'confirmed'
+                              ? 'bg-emerald-600'
+                              : 'bg-violet-600'
+                            : 'bg-slate-200'
+                        }`}
+                      />
+                      <span className={isDone ? 'text-slate-900 font-semibold' : 'text-slate-400'}>
+                        {step.label}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
 
-            <div className="divide-y divide-slate-100">
-              {cart.map((c) => (
-                <div key={c.key} className="py-2.5 flex items-start justify-between gap-3">
+            {checkoutStep === 'cart' && (
+              <>
+                {cart.length === 0 ? (
+                  <div className="py-10 text-center space-y-2">
+                    <ShoppingBag className="w-8 h-8 text-slate-300 mx-auto" />
+                    <p className="text-sm font-semibold text-slate-700">Your cart is empty</p>
+                    <p className="text-xs text-slate-500">Select dishes from the menu to start your order.</p>
+                    <button
+                      type="button"
+                      onClick={() => setShowCart(false)}
+                      className="mt-2 px-4 py-2 text-xs font-semibold bg-slate-900 text-white rounded-lg"
+                    >
+                      Browse Menu
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <div className="divide-y divide-slate-100">
+                      {cart.map((c) => (
+                        <div key={c.key} className="py-2.5 flex items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <p className="text-sm font-semibold text-slate-900">{c.product.name}</p>
+                            <p className="text-xs text-slate-500">
+                              {[c.selectedVariant?.name, ...c.selectedAddons.map((a) => a.name)]
+                                .filter(Boolean)
+                                .join(' · ')}
+                            </p>
+                            {c.note && <p className="text-xs text-amber-700 mt-0.5">{c.note}</p>}
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span className="font-mono text-xs font-semibold tabular-nums">
+                              {formatMoney(c.unitPrice * c.quantity, restaurant.currency)}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setCart((prev) =>
+                                  c.quantity <= 1
+                                    ? prev.filter((x) => x.key !== c.key)
+                                    : prev.map((x) =>
+                                        x.key === c.key ? { ...x, quantity: x.quantity - 1 } : x,
+                                      ),
+                                )
+                              }
+                              className="w-6 h-6 border border-slate-200 rounded text-xs font-bold"
+                            >
+                              -
+                            </button>
+                            <span className="w-4 text-center text-xs font-mono">{c.quantity}</span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setCart((prev) =>
+                                  prev.map((x) =>
+                                    x.key === c.key ? { ...x, quantity: x.quantity + 1 } : x,
+                                  ),
+                                )
+                              }
+                              className="w-6 h-6 bg-slate-900 text-white rounded text-xs font-bold"
+                            >
+                              +
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    {/* Smart Upselling (Gemini) */}
+                    {(upsellBusy || upsells.length > 0) && (
+                      <div className="bg-orange-50/70 border border-orange-200/80 rounded-xl p-3 space-y-2">
+                        <div className="flex items-center justify-between text-[11px] font-semibold text-orange-800">
+                          <span>Smart Pairings &amp; Upsell Picks</span>
+                          {upsellBusy && <span>Loading...</span>}
+                        </div>
+                        <div className="space-y-1.5">
+                          {upsells.map((u) => {
+                            const prod = products.find((p) => p.id === u.productId);
+                            if (!prod) return null;
+                            return (
+                              <div key={u.productId} className="flex items-center justify-between gap-2 bg-white border border-orange-200/60 rounded-lg px-2.5 py-1.5 text-xs">
+                                <div className="min-w-0">
+                                  <p className="font-semibold text-slate-900 truncate">{prod.name}</p>
+                                  <p className="text-[11px] text-slate-500 truncate">{u.reason}</p>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => quickAddProduct(prod, 1)}
+                                  className="shrink-0 px-2.5 py-1 bg-orange-600 text-white rounded-md font-semibold text-[11px]"
+                                >
+                                  + {formatMoney(prod.discountPrice ?? prod.price, restaurant.currency)}
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Coupon Code Input */}
+                    <div className="space-y-1.5">
+                      <div className="flex items-center gap-2">
+                        <input
+                          value={couponInput}
+                          onChange={(e) => setCouponInput(e.target.value.toUpperCase())}
+                          placeholder="Coupon code (FYNTRIC10, WELCOME50, FEAST15)"
+                          className="flex-1 px-3 py-2 text-xs border border-slate-200 rounded-lg uppercase font-mono"
+                        />
+                        {appliedCoupon ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAppliedCoupon(null);
+                              setCouponInput('');
+                              setCouponMessage('');
+                            }}
+                            className="px-3 py-2 text-xs font-semibold border border-slate-200 text-slate-700 rounded-lg hover:bg-slate-50"
+                          >
+                            Remove
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={handleApplyCoupon}
+                            className="px-3 py-2 text-xs font-semibold bg-violet-600 text-white rounded-lg hover:bg-violet-700"
+                          >
+                            Apply
+                          </button>
+                        )}
+                      </div>
+                      {couponMessage && (
+                        <p className={`text-[11px] ${appliedCoupon ? 'text-emerald-700' : 'text-rose-600'}`}>
+                          {couponMessage}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-1 text-xs">
+                      <div className="flex justify-between text-slate-600">
+                        <span>Subtotal</span>
+                        <span className="font-mono tabular-nums">{formatMoney(subtotal, restaurant.currency)}</span>
+                      </div>
+                      {discountAmount > 0 && (
+                        <div className="flex justify-between text-emerald-700 font-medium">
+                          <span>Discount ({appliedCoupon})</span>
+                          <span className="font-mono tabular-nums">-{formatMoney(discountAmount, restaurant.currency)}</span>
+                        </div>
+                      )}
+                      {restaurant.currency === 'INR' ? (
+                        <>
+                          <div className="flex justify-between text-slate-600">
+                            <span>CGST ({restaurant.taxRate / 2}%)</span>
+                            <span className="font-mono tabular-nums">{formatMoney(tax.cgstAmount, restaurant.currency)}</span>
+                          </div>
+                          <div className="flex justify-between text-slate-600">
+                            <span>SGST ({restaurant.taxRate / 2}%)</span>
+                            <span className="font-mono tabular-nums">{formatMoney(tax.sgstAmount, restaurant.currency)}</span>
+                          </div>
+                        </>
+                      ) : (
+                        <div className="flex justify-between text-slate-600">
+                          <span>VAT ({restaurant.taxRate}%)</span>
+                          <span className="font-mono tabular-nums">{formatMoney(tax.taxAmount, restaurant.currency)}</span>
+                        </div>
+                      )}
+                      <div className="flex justify-between font-bold text-sm text-slate-900 pt-1.5 border-t border-slate-200">
+                        <span>Total</span>
+                        <span className="font-mono tabular-nums">{formatMoney(tax.totalAmount, restaurant.currency)}</span>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCheckoutErrors({});
+                        setCheckoutStep('checkout');
+                      }}
+                      className="w-full py-3.5 text-sm font-semibold bg-violet-600 text-white rounded-xl hover:bg-violet-700 inline-flex items-center justify-center gap-2"
+                    >
+                      Proceed to Checkout
+                      <ArrowRight className="w-4 h-4" />
+                    </button>
+                  </>
+                )}
+              </>
+            )}
+
+            {checkoutStep === 'checkout' && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleCheckout();
+                }}
+                className="space-y-4"
+                noValidate
+              >
+                {/* Compact Order Summary */}
+                <div className="bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
                   <div className="min-w-0">
-                    <p className="text-sm font-semibold text-slate-900">{c.product.name}</p>
-                    <p className="text-xs text-slate-500">
-                      {[c.selectedVariant?.name, ...c.selectedAddons.map((a) => a.name)]
-                        .filter(Boolean)
-                        .join(' · ')}
+                    <p className="font-semibold text-slate-900">
+                      {totalCount} {totalCount === 1 ? 'item' : 'items'} · Table {table.tableNumber}
                     </p>
-                    {c.note && <p className="text-xs text-amber-700 mt-0.5">{c.note}</p>}
+                    <p className="text-slate-500 truncate">
+                      {cart.map((c) => `${c.quantity}× ${c.product.name}`).join(', ')}
+                    </p>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
-                    <span className="font-mono text-xs font-semibold tabular-nums">
-                      {formatMoney(c.unitPrice * c.quantity, restaurant.currency)}
+                    <span className="font-mono font-bold text-slate-900 tabular-nums">
+                      {formatMoney(tax.totalAmount, restaurant.currency)}
                     </span>
                     <button
                       type="button"
-                      onClick={() =>
-                        setCart((prev) =>
-                          c.quantity <= 1
-                            ? prev.filter((x) => x.key !== c.key)
-                            : prev.map((x) =>
-                                x.key === c.key ? { ...x, quantity: x.quantity - 1 } : x,
-                              ),
-                        )
-                      }
-                      className="w-6 h-6 border border-slate-200 rounded text-xs font-bold"
+                      onClick={() => setCheckoutStep('cart')}
+                      className="text-violet-600 font-semibold hover:underline"
                     >
-                      -
-                    </button>
-                    <span className="w-4 text-center text-xs font-mono">{c.quantity}</span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setCart((prev) =>
-                          prev.map((x) =>
-                            x.key === c.key ? { ...x, quantity: x.quantity + 1 } : x,
-                          ),
-                        )
-                      }
-                      className="w-6 h-6 bg-slate-900 text-white rounded text-xs font-bold"
-                    >
-                      +
+                      Edit
                     </button>
                   </div>
                 </div>
-              ))}
-            </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <input
-                value={guestName}
-                onChange={(e) => setGuestName(e.target.value)}
-                placeholder="Your name (optional)"
-                className="px-3 py-2 text-sm border border-slate-200 rounded-lg"
-              />
-              <input
-                value={cookingNotes}
-                onChange={(e) => setCookingNotes(e.target.value)}
-                placeholder="Kitchen notes"
-                className="px-3 py-2 text-sm border border-slate-200 rounded-lg"
-              />
-            </div>
+                {/* Customer Name & Mobile Number */}
+                <div className="space-y-3">
+                  <div>
+                    <label htmlFor="checkout-customer-name" className="block text-xs font-semibold text-slate-800 mb-1">
+                      Customer Name <span className="text-rose-600">*</span>
+                    </label>
+                    <div className="relative">
+                      <User className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        id="checkout-customer-name"
+                        type="text"
+                        required
+                        autoComplete="name"
+                        maxLength={80}
+                        value={guestName}
+                        onChange={(e) => handleSetGuestName(e.target.value)}
+                        placeholder="Enter your full name"
+                        className={`w-full pl-9 pr-3 py-2.5 text-sm border rounded-xl focus:outline-none focus:ring-2 ${
+                          checkoutErrors.name
+                            ? 'border-rose-400 focus:ring-rose-500/20 bg-rose-50/40'
+                            : 'border-slate-200 focus:ring-violet-500/25'
+                        }`}
+                      />
+                    </div>
+                    {checkoutErrors.name && (
+                      <p className="mt-1 text-xs text-rose-600">{checkoutErrors.name}</p>
+                    )}
+                  </div>
 
-            {/* Priority & Scheduled Ordering */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <div>
-                <label className="block text-[11px] font-semibold text-slate-600 mb-1">Order Priority</label>
-                <select
-                  value={orderPriority}
-                  onChange={(e) => setOrderPriority(e.target.value as NonNullable<OrderRecord['priority']>)}
-                  className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                  <div>
+                    <label htmlFor="checkout-customer-phone" className="block text-xs font-semibold text-slate-800 mb-1">
+                      Mobile Number <span className="text-rose-600">*</span>
+                    </label>
+                    <div className="relative">
+                      <Phone className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        id="checkout-customer-phone"
+                        type="tel"
+                        inputMode="tel"
+                        required
+                        autoComplete="tel"
+                        maxLength={20}
+                        value={guestPhone}
+                        onChange={(e) => handleSetGuestPhone(e.target.value)}
+                        placeholder="+91 98765 43210"
+                        className={`w-full pl-9 pr-3 py-2.5 text-sm border rounded-xl font-mono focus:outline-none focus:ring-2 ${
+                          checkoutErrors.phone
+                            ? 'border-rose-400 focus:ring-rose-500/20 bg-rose-50/40'
+                            : 'border-slate-200 focus:ring-violet-500/25'
+                        }`}
+                      />
+                    </div>
+                    {checkoutErrors.phone && (
+                      <p className="mt-1 text-xs text-rose-600">{checkoutErrors.phone}</p>
+                    )}
+                  </div>
+
+                  {/* WhatsApp Updates Consent Checkbox */}
+                  <label
+                    htmlFor="checkout-whatsapp-consent"
+                    className={`flex items-start gap-3 p-3.5 rounded-xl border cursor-pointer transition-colors ${
+                      whatsappConsent
+                        ? 'border-emerald-400 bg-emerald-50/80'
+                        : 'border-slate-200 bg-slate-50/70 hover:bg-slate-50'
+                    }`}
+                  >
+                    <input
+                      id="checkout-whatsapp-consent"
+                      type="checkbox"
+                      checked={whatsappConsent}
+                      onChange={(e) => setWhatsappConsent(e.target.checked)}
+                      className="mt-0.5 w-4 h-4 rounded border-slate-300 accent-emerald-600 shrink-0"
+                    />
+                    <div className="min-w-0">
+                      <span className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                        <MessageCircle
+                          className={`w-3.5 h-3.5 shrink-0 ${
+                            whatsappConsent ? 'text-emerald-600' : 'text-slate-500'
+                          }`}
+                        />
+                        Receive live order updates on WhatsApp
+                      </span>
+                      <p className="text-[11px] text-slate-600 mt-0.5 leading-relaxed">
+                        I consent to receive order confirmation, prep time ETA, and food-ready alerts on WhatsApp
+                        {guestPhone.trim() ? ` at ${guestPhone.trim()}` : ''}.
+                      </p>
+                    </div>
+                  </label>
+                </div>
+
+                {/* Notes, Priority & Scheduled Ordering */}
+                <div className="space-y-2.5 pt-1 border-t border-slate-100">
+                  <div>
+                    <label htmlFor="checkout-kitchen-notes" className="block text-[11px] font-semibold text-slate-600 mb-1">
+                      Kitchen Notes (optional)
+                    </label>
+                    <input
+                      id="checkout-kitchen-notes"
+                      value={cookingNotes}
+                      onChange={(e) => setCookingNotes(e.target.value)}
+                      maxLength={300}
+                      placeholder="e.g., Less spicy, serve starters first"
+                      className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label htmlFor="checkout-priority" className="block text-[11px] font-semibold text-slate-600 mb-1">
+                        Order Priority
+                      </label>
+                      <select
+                        id="checkout-priority"
+                        value={orderPriority}
+                        onChange={(e) => setOrderPriority(e.target.value as NonNullable<OrderRecord['priority']>)}
+                        className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                      >
+                        <option value="normal">Standard</option>
+                        <option value="rush">Rush (Express Prep)</option>
+                        <option value="vip">VIP Table</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label htmlFor="checkout-schedule" className="block text-[11px] font-semibold text-slate-600 mb-1">
+                        Schedule For (optional)
+                      </label>
+                      <input
+                        id="checkout-schedule"
+                        type="datetime-local"
+                        value={scheduledFor}
+                        onChange={(e) => setScheduledFor(e.target.value)}
+                        className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {/* Final Total Breakdown */}
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-1 text-xs">
+                  <div className="flex justify-between text-slate-600">
+                    <span>Subtotal</span>
+                    <span className="font-mono tabular-nums">{formatMoney(subtotal, restaurant.currency)}</span>
+                  </div>
+                  {discountAmount > 0 && (
+                    <div className="flex justify-between text-emerald-700 font-medium">
+                      <span>Discount ({appliedCoupon})</span>
+                      <span className="font-mono tabular-nums">-{formatMoney(discountAmount, restaurant.currency)}</span>
+                    </div>
+                  )}
+                  <div className="flex justify-between text-slate-600">
+                    <span>{restaurant.currency === 'INR' ? `GST (${restaurant.taxRate}%)` : `VAT (${restaurant.taxRate}%)`}</span>
+                    <span className="font-mono tabular-nums">{formatMoney(tax.taxAmount, restaurant.currency)}</span>
+                  </div>
+                  <div className="flex justify-between font-bold text-sm text-slate-900 pt-1.5 border-t border-slate-200">
+                    <span>Total Payable</span>
+                    <span className="font-mono tabular-nums">{formatMoney(tax.totalAmount, restaurant.currency)}</span>
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={placing || !table.qrActive}
+                  className="w-full py-3.5 text-sm font-semibold bg-emerald-600 text-white rounded-xl hover:bg-emerald-700 disabled:opacity-50 inline-flex items-center justify-center gap-2"
                 >
-                  <option value="normal">Standard</option>
-                  <option value="rush">Rush (Express Prep)</option>
-                  <option value="vip">VIP Table</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-[11px] font-semibold text-slate-600 mb-1">Schedule For (optional)</label>
-                <input
-                  type="datetime-local"
-                  value={scheduledFor}
-                  onChange={(e) => setScheduledFor(e.target.value)}
-                  className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
-                />
-              </div>
-            </div>
-
-            {/* Smart Upselling (Gemini) */}
-            {(upsellBusy || upsells.length > 0) && (
-              <div className="bg-orange-50/70 border border-orange-200/80 rounded-xl p-3 space-y-2">
-                <div className="flex items-center justify-between text-[11px] font-semibold text-orange-800">
-                  <span>Smart Pairings &amp; Upsell Picks</span>
-                  {upsellBusy && <span>Loading...</span>}
-                </div>
-                <div className="space-y-1.5">
-                  {upsells.map((u) => {
-                    const prod = products.find((p) => p.id === u.productId);
-                    if (!prod) return null;
-                    return (
-                      <div key={u.productId} className="flex items-center justify-between gap-2 bg-white border border-orange-200/60 rounded-lg px-2.5 py-1.5 text-xs">
-                        <div className="min-w-0">
-                          <p className="font-semibold text-slate-900 truncate">{prod.name}</p>
-                          <p className="text-[11px] text-slate-500 truncate">{u.reason}</p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => quickAddProduct(prod, 1)}
-                          className="shrink-0 px-2.5 py-1 bg-orange-600 text-white rounded-md font-semibold text-[11px]"
-                        >
-                          + {formatMoney(prod.discountPrice ?? prod.price, restaurant.currency)}
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
+                  <CheckCircle2 className="w-4 h-4" />
+                  {placing
+                    ? 'Confirming Order...'
+                    : `Confirm Order (${formatMoney(tax.totalAmount, restaurant.currency)})`}
+                </button>
+              </form>
             )}
 
-            {/* Coupon Code Input */}
-            <div className="space-y-1.5">
-              <div className="flex items-center gap-2">
-                <input
-                  value={couponInput}
-                  onChange={(e) => setCouponInput(e.target.value.toUpperCase())}
-                  placeholder="Coupon code (FYNTRIC10, WELCOME50, FEAST15)"
-                  className="flex-1 px-3 py-2 text-xs border border-slate-200 rounded-lg uppercase font-mono"
-                />
-                {appliedCoupon ? (
+            {checkoutStep === 'confirmed' && confirmedOrder && (
+              <div className="space-y-4">
+                <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-5 text-center space-y-1.5">
+                  <CheckCircle2 className="w-10 h-10 text-emerald-600 mx-auto" />
+                  <h3 className="text-lg font-bold text-emerald-950">Order Confirmed!</h3>
+                  <p className="text-xs text-emerald-800">
+                    Your order <span className="font-mono font-bold">{confirmedOrder.orderNumber}</span> for Table{' '}
+                    <span className="font-semibold">{confirmedOrder.tableNumber}</span> has been sent to your waiter.
+                  </p>
+                </div>
+
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-2 text-xs">
+                  <div className="flex justify-between gap-2">
+                    <span className="text-slate-500">Customer Name</span>
+                    <span className="font-semibold text-slate-900 text-right">{confirmedOrder.customerName}</span>
+                  </div>
+                  {confirmedOrder.customerPhone && (
+                    <div className="flex justify-between gap-2">
+                      <span className="text-slate-500">Mobile Number</span>
+                      <span className="font-mono font-semibold text-slate-900">{confirmedOrder.customerPhone}</span>
+                    </div>
+                  )}
+                  <div className="flex justify-between gap-2">
+                    <span className="text-slate-500">WhatsApp Updates</span>
+                    <span
+                      className={`font-semibold inline-flex items-center gap-1 ${
+                        confirmedOrder.whatsappUpdatesConsent ? 'text-emerald-700' : 'text-slate-500'
+                      }`}
+                    >
+                      <MessageCircle className="w-3.5 h-3.5" />
+                      {confirmedOrder.whatsappUpdatesConsent ? 'Opted in' : 'Not enabled'}
+                    </span>
+                  </div>
+                  <div className="border-t border-slate-200 pt-2 space-y-1">
+                    {confirmedOrder.items.map((it, idx) => (
+                      <div key={`${it.productId}-${idx}`} className="flex justify-between text-slate-700">
+                        <span>
+                          {it.quantity}× {it.name}
+                        </span>
+                        <span className="font-mono tabular-nums">
+                          {formatMoney(it.unitPrice * it.quantity, restaurant.currency)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="flex justify-between font-bold text-sm text-slate-900 pt-2 border-t border-slate-200">
+                    <span>Total</span>
+                    <span className="font-mono tabular-nums">
+                      {formatMoney(confirmedOrder.totalAmount, restaurant.currency)}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5">
                   <button
                     type="button"
                     onClick={() => {
-                      setAppliedCoupon(null);
-                      setCouponInput('');
-                      setCouponMessage('');
+                      setShowCart(false);
+                      setCheckoutStep('cart');
                     }}
-                    className="px-3 py-2 text-xs font-semibold border border-slate-200 text-slate-700 rounded-lg hover:bg-slate-50"
+                    className="py-3 text-xs font-semibold border border-slate-200 text-slate-700 rounded-xl hover:bg-slate-50"
                   >
-                    Remove
+                    Order More
                   </button>
-                ) : (
                   <button
                     type="button"
-                    onClick={handleApplyCoupon}
-                    className="px-3 py-2 text-xs font-semibold bg-violet-600 text-white rounded-lg hover:bg-violet-700"
+                    onClick={() => {
+                      setShowCart(false);
+                      setCheckoutStep('cart');
+                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                    }}
+                    className="py-3 text-xs font-semibold bg-violet-600 text-white rounded-xl hover:bg-violet-700"
                   >
-                    Apply
+                    Track Order Live
                   </button>
-                )}
-              </div>
-              {couponMessage && (
-                <p className={`text-[11px] ${appliedCoupon ? 'text-emerald-700' : 'text-rose-600'}`}>
-                  {couponMessage}
-                </p>
-              )}
-            </div>
-
-            <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-1 text-xs">
-              <div className="flex justify-between text-slate-600">
-                <span>Subtotal</span>
-                <span className="font-mono tabular-nums">{formatMoney(subtotal, restaurant.currency)}</span>
-              </div>
-              {discountAmount > 0 && (
-                <div className="flex justify-between text-emerald-700 font-medium">
-                  <span>Discount ({appliedCoupon})</span>
-                  <span className="font-mono tabular-nums">-{formatMoney(discountAmount, restaurant.currency)}</span>
                 </div>
-              )}
-              {restaurant.currency === 'INR' ? (
-                <>
-                  <div className="flex justify-between text-slate-600">
-                    <span>CGST ({restaurant.taxRate / 2}%)</span>
-                    <span className="font-mono tabular-nums">{formatMoney(tax.cgstAmount, restaurant.currency)}</span>
-                  </div>
-                  <div className="flex justify-between text-slate-600">
-                    <span>SGST ({restaurant.taxRate / 2}%)</span>
-                    <span className="font-mono tabular-nums">{formatMoney(tax.sgstAmount, restaurant.currency)}</span>
-                  </div>
-                </>
-              ) : (
-                <div className="flex justify-between text-slate-600">
-                  <span>VAT ({restaurant.taxRate}%)</span>
-                  <span className="font-mono tabular-nums">{formatMoney(tax.taxAmount, restaurant.currency)}</span>
-                </div>
-              )}
-              <div className="flex justify-between font-bold text-sm text-slate-900 pt-1.5 border-t border-slate-200">
-                <span>Total</span>
-                <span className="font-mono tabular-nums">{formatMoney(tax.totalAmount, restaurant.currency)}</span>
               </div>
-            </div>
-
-            <button
-              type="button"
-              disabled={placing}
-              onClick={handleCheckout}
-              className="w-full py-3.5 text-sm font-semibold bg-violet-600 text-white rounded-xl hover:bg-violet-700 disabled:opacity-50 inline-flex items-center justify-center gap-2"
-            >
-              <CheckCircle2 className="w-4 h-4" />
-              {placing
-                ? 'Placing Order...'
-                : `Place Order (${formatMoney(tax.totalAmount, restaurant.currency)})`}
-            </button>
+            )}
           </div>
         </div>
       )}

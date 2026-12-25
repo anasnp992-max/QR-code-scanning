@@ -390,7 +390,8 @@ export function WaiterView({
                       </p>
                       <p className="text-xs text-slate-600 mt-0.5">
                         {order.customerName}
-                        {order.customerPhone ? ` · ${order.customerPhone}` : ''} · {formatTime(order.createdAtMs)}
+                        {order.customerPhone ? ` · ${order.customerPhone}` : ''}
+                        {order.whatsappUpdatesConsent ? ' · WhatsApp Updates' : ''} · {formatTime(order.createdAtMs)}
                       </p>
                     </div>
                     <div className="text-right shrink-0">
@@ -947,7 +948,8 @@ export function WaiterView({
                 </h3>
                 <p className="text-xs text-slate-500">
                   {viewingOrder.customerName}
-                  {viewingOrder.customerPhone ? ` · ${viewingOrder.customerPhone}` : ''} ·{' '}
+                  {viewingOrder.customerPhone ? ` · ${viewingOrder.customerPhone}` : ''}
+                  {viewingOrder.whatsappUpdatesConsent ? ' · WhatsApp Updates' : ''} ·{' '}
                   {ORDER_STATUS_META[viewingOrder.status].label}
                 </p>
               </div>

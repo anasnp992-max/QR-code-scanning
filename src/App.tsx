@@ -1,13 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   Bell,
   ChefHat,
-  CloudUpload,
   Heart,
   KeyRound,
   LayoutDashboard,
-  LogIn,
   LogOut,
   Menu as MenuIcon,
   Package,
@@ -69,36 +66,6 @@ import {
   computeParentStatusFromItems,
   isOrderVisibleToKitchen,
 } from './lib/restaurantIntelligence.ts';
-import {
-  auth,
-  logOut,
-  signInWithGoogle,
-  SUPER_ADMIN_EMAIL,
-  testConnection,
-} from './lib/firebase.ts';
-import {
-  deleteCategoryFromCloud,
-  deleteProductFromCloud,
-  loadBranchesFromCloud,
-  loadCategoriesFromCloud,
-  loadIngredientsFromCloud,
-  loadProductsFromCloud,
-  loadRbacFromCloud,
-  loadStaffShiftsFromCloud,
-  loadStockTransfersFromCloud,
-  persistAuditLogToCloud,
-  persistBranchToCloud,
-  persistCategoryToCloud,
-  persistIngredientToCloud,
-  persistOrderToCloud,
-  persistProductToCloud,
-  persistRestaurantStatusToCloud,
-  persistStaffShiftToCloud,
-  persistStockTransferToCloud,
-  persistTableToCloud,
-  seedDemoWorkspaceToFirestore,
-  syncUserProfile,
-} from './lib/firestoreStore.ts';
 import type { CsvImportPreview } from './lib/menuCsv.ts';
 import {
   deleteLocalDoc,
@@ -176,13 +143,10 @@ const NAV_ITEMS: { key: NavKey; label: string; icon: typeof LayoutDashboard; rol
 ];
 
 export default function App() {
-  const [fbUser, setFbUser] = useState<User | null>(null);
-  const [authReady, setAuthReady] = useState(false);
   const [role, setRole] = useState<UserRole>('admin');
   const [activeNav, setActiveNav] = useState<NavKey>('admin_panel');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [syncMessage, setSyncMessage] = useState('');
-  const [syncing, setSyncing] = useState(false);
 
   // Domain State (Connected single-brand multi-branch)
   const [restaurants, setRestaurants] = useState<Restaurant[]>(INITIAL_RESTAURANTS);
@@ -206,7 +170,6 @@ export default function App() {
   const [showChangePassword, setShowChangePassword] = useState(false);
   const rbacTokenRef = useRef(rbacToken);
   rbacTokenRef.current = rbacToken;
-  const rbacHydratedRef = useRef(false);
   const localDbHydratedRef = useRef(false);
 
   useEffect(() => {
@@ -351,9 +314,8 @@ export default function App() {
     });
   };
 
-  // Startup connection test & URL QR parameter handling
+  // Startup URL QR parameter handling
   useEffect(() => {
-    testConnection();
 
     const params = new URLSearchParams(window.location.search);
     const viewParam = params.get('view');
@@ -397,48 +359,6 @@ export default function App() {
       })
       .catch(() => {})
       .finally(() => setRbacAuthChecked(true));
-
-    const unsub = onAuthStateChanged(auth, async (user) => {
-      setFbUser(user);
-      setAuthReady(true);
-      if (user) {
-        await syncUserProfile().catch(() => {});
-        const rootRestId = INITIAL_RESTAURANTS[0].restaurantId;
-        const [
-          cloudBranches,
-          cloudCategories,
-          cloudProducts,
-          cloudIngredients,
-          cloudTransfers,
-          cloudShifts,
-        ] = await Promise.all([
-          loadBranchesFromCloud(rootRestId),
-          loadCategoriesFromCloud(rootRestId),
-          loadProductsFromCloud(rootRestId),
-          loadIngredientsFromCloud(rootRestId),
-          loadStockTransfersFromCloud(rootRestId),
-          loadStaffShiftsFromCloud(rootRestId),
-        ]);
-        if (cloudBranches && cloudBranches.length > 0) {
-          setBranches(cloudBranches);
-        }
-        if (cloudCategories && cloudCategories.length > 0) {
-          setCategories(cloudCategories);
-        }
-        if (cloudProducts && cloudProducts.length > 0) {
-          setProducts(cloudProducts);
-        }
-        if (cloudIngredients || cloudTransfers || cloudShifts) {
-          setAdvanced((prev) => ({
-            ...prev,
-            ...(cloudIngredients && cloudIngredients.length > 0 ? { ingredients: cloudIngredients } : {}),
-            ...(cloudTransfers && cloudTransfers.length > 0 ? { stockTransfers: cloudTransfers } : {}),
-            ...(cloudShifts && cloudShifts.length > 0 ? { shifts: cloudShifts } : {}),
-          }));
-        }
-      }
-    });
-    return unsub;
   }, []);
 
   // Load persisted public menu data (branches, categories, products, tables, restaurants) from local SQLite DB on startup
@@ -534,33 +454,6 @@ export default function App() {
       cancelled = true;
     };
   }, [rbacToken, rbacSession]);
-
-  // Guarded one-time hydration of roles, permissions & branch access from Cloud Firestore for Admin
-  useEffect(() => {
-    if (!fbUser || !rbacToken || !rbacSession?.isSuperAdmin) return;
-    if (rbacHydratedRef.current) return;
-    rbacHydratedRef.current = true;
-    const rootRestId = INITIAL_RESTAURANTS[0].restaurantId;
-    let cancelled = false;
-    loadRbacFromCloud(rootRestId)
-      .then(async (bundle) => {
-        if (cancelled || !bundle) return;
-        const res = await fetch('/api/rbac/hydrate', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${rbacToken}`,
-          },
-          body: JSON.stringify(bundle),
-        });
-        if (!res.ok || cancelled) return;
-        refreshRbacSession();
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [fbUser, rbacToken, rbacSession?.isSuperAdmin]);
 
   // Real-time order synchronization across devices (SSE) and browser tabs (BroadcastChannel)
   useEffect(() => {
@@ -809,7 +702,7 @@ export default function App() {
     }
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
-    const actorId = rbacSession?.user.id || fbUser?.uid || 'staff';
+    const actorId = rbacSession?.user.id || 'staff';
     const localTicketId =
       nextStatus === 'sent_to_kitchen'
         ? `KOT-${target.orderNumber.replace(/[^A-Z0-9]/gi, '').slice(-4)}-${Math.random().toString(16).slice(2, 6).toUpperCase()}`
@@ -842,7 +735,6 @@ export default function App() {
         if (data?.order) {
           const serverOrder = data.order as OrderRecord;
           setOrders((prev) => prev.map((o) => (o.id === orderId ? { ...o, ...serverOrder } : o)));
-          persistOrderToCloud(serverOrder).catch(() => {});
           broadcastRef.current?.postMessage({ type: 'order:updated', order: serverOrder });
         }
       })
@@ -880,7 +772,6 @@ export default function App() {
               ],
               updatedAt: nowIso,
             };
-            persistOrderToCloud(optimistic).catch(() => {});
             broadcastRef.current?.postMessage({ type: 'order:updated', order: optimistic });
             return optimistic;
           }),
@@ -940,7 +831,6 @@ export default function App() {
           assignedWaiterName: waiterName || undefined,
           updatedAt: nowIso,
         };
-        persistOrderToCloud(updated).catch(() => {});
         relayOrderUpdate(updated, { assignedWaiterName: waiterName || undefined });
         return updated;
       }),
@@ -987,7 +877,6 @@ export default function App() {
   };
 
   const handleRbacSignOut = () => {
-    rbacHydratedRef.current = false;
     localDbHydratedRef.current = false;
     setRbacToken('');
     setRbacSession(null);
@@ -1053,7 +942,7 @@ export default function App() {
     const entry: AuditLogRecord = {
       id: `aud-${Date.now()}-${Math.floor(Math.random() * 99)}`,
       restaurantId: activeRestaurant.restaurantId,
-      actorUid: fbUser?.uid || 'local-session',
+      actorUid: rbacSession?.user.id || 'local-session',
       actorRole: role,
       action,
       entityType,
@@ -1062,7 +951,6 @@ export default function App() {
       createdAtMs: Date.now(),
     };
     setAuditLogs((prev) => [entry, ...prev]);
-    persistAuditLogToCloud(entry).catch(() => {});
     void saveLocalDoc('auditLogs', entry.id, entry, rbacTokenRef.current);
   };
 
@@ -1070,31 +958,6 @@ export default function App() {
     setRole(nextRole);
     setActiveNav(ROLE_DEFAULT_NAV[nextRole]);
     setMobileMenuOpen(false);
-  };
-
-  const handleSignIn = async () => {
-    try {
-      const res = await signInWithGoogle();
-      setSyncMessage(`Signed in as ${res.user.email}`);
-      if (res.user.email === SUPER_ADMIN_EMAIL) {
-        setRole('admin');
-      }
-    } catch (error) {
-      setSyncMessage(error instanceof Error ? error.message : 'Sign-in cancelled.');
-    }
-  };
-
-  const handleCloudSeed = async () => {
-    setSyncing(true);
-    setSyncMessage('');
-    try {
-      const result = await seedDemoWorkspaceToFirestore();
-      setSyncMessage(result.message);
-    } catch (error) {
-      setSyncMessage(error instanceof Error ? error.message : 'Cloud sync failed.');
-    } finally {
-      setSyncing(false);
-    }
   };
 
   const handleAdvanceStatus = (orderId: string, nextStatus: OrderStatus, actorName: string) => {
@@ -1132,7 +995,6 @@ export default function App() {
           updatedAt: nowIso,
         };
         const updated: OrderRecord = { ...order, ...patch };
-        persistOrderToCloud(updated).catch(() => {});
         relayOrderUpdate(updated, {
           status: patch.status,
           deliveryStatus: patch.deliveryStatus,
@@ -1172,7 +1034,6 @@ export default function App() {
           statusHistory,
           updatedAt: nowIso,
         };
-        persistOrderToCloud(updated).catch(() => {});
         relayOrderUpdate(updated, {
           status: 'preparing',
           prepStartedAtMs: updated.prepStartedAtMs,
@@ -1217,7 +1078,6 @@ export default function App() {
             estimatedReadyAt,
             updatedAt: nowIso,
           };
-          persistOrderToCloud(updated).catch(() => {});
           relayOrderUpdate(updated, {
             prepPausedAtMs: null,
             pausedAccumulatedMs,
@@ -1230,7 +1090,6 @@ export default function App() {
           prepPausedAtMs: nowMs,
           updatedAt: nowIso,
         };
-        persistOrderToCloud(updated).catch(() => {});
         relayOrderUpdate(updated, { prepPausedAtMs: nowMs });
         return updated;
       }),
@@ -1253,7 +1112,6 @@ export default function App() {
           estimatedReadyAt,
           updatedAt: nowIso,
         };
-        persistOrderToCloud(updated).catch(() => {});
         relayOrderUpdate(updated, {
           estimatedPrepMinutes: cleanMins,
           estimatedReadyAt,
@@ -1305,7 +1163,6 @@ export default function App() {
           statusHistory,
           updatedAt: nowIso,
         };
-        persistOrderToCloud(updated).catch(() => {});
         relayOrderUpdate(updated, {
           itemStatuses,
           status: syncedStatus,
@@ -1379,7 +1236,7 @@ export default function App() {
       orderNumber: orderNum,
       tableId: input.tableId || 'kitchen-direct',
       tableNumber: input.tableNumber || (isDelivery ? 'DEL' : input.orderType === 'takeaway' ? 'TAW' : 'T01'),
-      customerId: fbUser?.uid || 'kitchen-manual',
+      customerId: 'kitchen-manual',
       customerName: input.customerName || 'Walk-in Guest',
       customerPhone: input.customerPhone || undefined,
       orderType: input.orderType,
@@ -1417,7 +1274,6 @@ export default function App() {
       orderItems.map((it) => ({ productId: it.productId, quantity: it.quantity })),
       activeRestaurant.restaurantId,
     );
-    persistOrderToCloud(newOrder).catch(() => {});
     relayNewOrder(newOrder);
     pushAudit(
       'order.created_kitchen_manual',
@@ -1477,7 +1333,6 @@ export default function App() {
             { status: syncedStatus, at: nowIso, by: `${actorName} (Order Edited)` },
           ],
         };
-        persistOrderToCloud(updated).catch(() => {});
         relayOrderUpdate(updated, {
           items,
           itemStatuses: nextItemStatuses,
@@ -1519,7 +1374,6 @@ export default function App() {
             ],
             updatedAt: nowIso,
           };
-          persistOrderToCloud(updated).catch(() => {});
           relayOrderUpdate(updated, {
             status: 'on_hold',
             previousStatusBeforeHold: updated.previousStatusBeforeHold,
@@ -1549,7 +1403,6 @@ export default function App() {
           ],
           updatedAt: nowIso,
         };
-        persistOrderToCloud(updated).catch(() => {});
         relayOrderUpdate(updated, {
           status: restoredStatus,
           holdReason: undefined,
@@ -1580,7 +1433,6 @@ export default function App() {
           assignedStation: station,
           updatedAt: nowIso,
         };
-        persistOrderToCloud(updated).catch(() => {});
         relayOrderUpdate(updated, { assignedStation: station });
         return updated;
       }),
@@ -1598,7 +1450,6 @@ export default function App() {
           assignedStaffName: staffName || undefined,
           updatedAt: nowIso,
         };
-        persistOrderToCloud(updated).catch(() => {});
         relayOrderUpdate(updated, { assignedStaffName: staffName || undefined });
         return updated;
       }),
@@ -1631,7 +1482,6 @@ export default function App() {
           priorityHistory,
           updatedAt: nowIso,
         };
-        persistOrderToCloud(updated).catch(() => {});
         relayOrderUpdate(updated, {
           priority: nextPriority,
           delayEscalated: updated.delayEscalated,
@@ -1686,7 +1536,6 @@ export default function App() {
           updatedAt: nowIso,
         };
         const updated: OrderRecord = { ...order, ...patch };
-        persistOrderToCloud(updated).catch(() => {});
         relayOrderUpdate(updated, {
           deliveryStatus: patch.deliveryStatus,
           status: patch.status,
@@ -1720,7 +1569,6 @@ export default function App() {
           waiterAcknowledgedBy: waiterName,
           updatedAt: nowIso,
         };
-        persistOrderToCloud(updated).catch(() => {});
         relayOrderUpdate(updated, {
           waiterAcknowledgedAt: nowIso,
           waiterAcknowledgedBy: waiterName,
@@ -1752,7 +1600,7 @@ export default function App() {
       target && (target.status === 'sent_to_kitchen' || target.kitchenTicketId)
         ? 'accepted_by_kitchen'
         : 'accepted';
-    const actorId = rbacSession?.user.id || fbUser?.uid || 'kitchen';
+    const actorId = rbacSession?.user.id || 'kitchen';
 
     setOrders((prev) =>
       prev.map((order) => {
@@ -1781,7 +1629,6 @@ export default function App() {
           updatedAt: nowIso,
         };
         const updated: OrderRecord = { ...order, ...patch };
-        persistOrderToCloud(updated).catch(() => {});
         relayOrderUpdate(updated, {
           status: nextKitchenAcceptStatus,
           estimatedPrepMinutes: cleanMins,
@@ -1837,7 +1684,6 @@ export default function App() {
           supplierNotifiedAt: order.supplierNotifiedAt || nowIso,
           updatedAt: nowIso,
         };
-        persistOrderToCloud(updated).catch(() => {});
         relayOrderUpdate(updated, {
           supplierStatus,
           supplierNotifiedAt: updated.supplierNotifiedAt,
@@ -1861,7 +1707,6 @@ export default function App() {
           status: 'cancelled',
           statusHistory,
         };
-        persistOrderToCloud(updated).catch(() => {});
         relayOrderUpdate(updated, { status: 'cancelled', statusHistory });
         return updated;
       }),
@@ -1899,7 +1744,6 @@ export default function App() {
           taxAmount: tax.taxAmount,
           totalAmount: tax.totalAmount,
         };
-        persistOrderToCloud(updated).catch(() => {});
         relayOrderUpdate(updated, {
           items,
           subtotal: tax.subtotal,
@@ -1916,6 +1760,9 @@ export default function App() {
   const handleSubmitCustomerOrder = (params: {
     cart: CartItem[];
     customerName: string;
+    customerPhone?: string;
+    whatsappUpdatesConsent?: boolean;
+    whatsappConsentAt?: string;
     cookingNotes: string;
     priority?: OrderRecord['priority'];
     scheduledFor?: string;
@@ -1933,7 +1780,8 @@ export default function App() {
     const orderSource = params.sourceOverride || 'qr';
     const isWaiterMediated = orderSource === 'qr' || orderSource === 'kiosk';
     const nowIso = new Date().toISOString();
-    const customerUid = fbUser?.uid || 'guest-qr';
+    const customerUid = 'guest-qr';
+    const cleanedPhone = params.customerPhone?.trim();
     const newOrder: OrderRecord = {
       id: orderId,
       restaurantId: activeRestaurant.restaurantId,
@@ -1943,6 +1791,9 @@ export default function App() {
       tableNumber: activeCustomerTable.tableNumber,
       customerId: customerUid,
       customerName: params.customerName,
+      customerPhone: cleanedPhone || undefined,
+      whatsappUpdatesConsent: params.whatsappUpdatesConsent ? true : false,
+      whatsappConsentAt: params.whatsappUpdatesConsent ? params.whatsappConsentAt || nowIso : undefined,
       status: isWaiterMediated ? 'waiting_for_waiter' : 'new',
       paymentStatus: 'unpaid',
       items: params.cart.map((c) => ({
@@ -1993,7 +1844,6 @@ export default function App() {
       params.cart.map((c) => ({ productId: c.product.id, quantity: c.quantity })),
       activeRestaurant.restaurantId,
     );
-    persistOrderToCloud(newOrder).catch(() => {});
     relayNewOrder(newOrder);
 
     pushAudit(
@@ -2025,7 +1875,7 @@ export default function App() {
       orderNumber: orderNum,
       tableId: table.id,
       tableNumber: table.tableNumber,
-      customerId: fbUser?.uid || 'waiter-manual',
+      customerId: 'waiter-manual',
       customerName: guestName,
       status: 'new',
       paymentStatus: 'unpaid',
@@ -2057,7 +1907,6 @@ export default function App() {
       items.map((it) => ({ productId: it.product.id, quantity: it.qty })),
       activeRestaurant.restaurantId,
     );
-    persistOrderToCloud(newOrder).catch(() => {});
     relayNewOrder(newOrder);
     pushAudit('order.created_waiter', 'order', orderId, `Manual order ${orderNum} punched for ${table.tableNumber}.`);
   };
@@ -2082,7 +1931,6 @@ export default function App() {
         const paymentStatus: OrderRecord['paymentStatus'] =
           record.remainingBalance <= 0.01 ? 'paid' : 'partial';
         const updated: OrderRecord = { ...o, paidAmount, paymentStatus };
-        persistOrderToCloud(updated).catch(() => {});
         relayOrderUpdate(updated, { paidAmount, paymentStatus });
         return updated;
       }),
@@ -2142,7 +1990,6 @@ export default function App() {
       qrActive: true,
     };
     setTables((prev) => [...prev, table]);
-    persistTableToCloud(table).catch(() => {});
     void saveLocalDoc('tables', table.id, table, rbacTokenRef.current);
     const brName = branches.find((b) => b.id === targetBranchId)?.name || targetBranchId;
     pushAudit('table.created', 'table', id, `Created table ${data.tableNumber} at ${brName} with signed QR.`);
@@ -2153,7 +2000,6 @@ export default function App() {
       prev.map((t) => {
         if (t.id !== tableId) return t;
         const updated = { ...t, ...patch };
-        persistTableToCloud(updated).catch(() => {});
         void saveLocalDoc('tables', updated.id, updated, rbacTokenRef.current);
         return updated;
       }),
@@ -2173,7 +2019,6 @@ export default function App() {
             capacity: tgt.capacity + src.capacity,
             mergedWith: src.tableNumber,
           };
-          persistTableToCloud(updated).catch(() => {});
           void saveLocalDoc('tables', updated.id, updated, rbacTokenRef.current);
           return updated;
         }
@@ -2183,7 +2028,6 @@ export default function App() {
             mergedWith: tgt.tableNumber,
             status: 'reserved',
           };
-          persistTableToCloud(updated).catch(() => {});
           void saveLocalDoc('tables', updated.id, updated, rbacTokenRef.current);
           return updated;
         }
@@ -2202,7 +2046,6 @@ export default function App() {
       prev.map((o) => {
         if (o.id !== orderId) return o;
         const updated: OrderRecord = { ...o, tableId: dest.id, tableNumber: dest.tableNumber };
-        persistOrderToCloud(updated).catch(() => {});
         relayOrderUpdate(updated, { tableId: dest.id, tableNumber: dest.tableNumber });
         void saveLocalDoc('orders', updated.id, updated, rbacTokenRef.current);
         return updated;
@@ -2212,13 +2055,11 @@ export default function App() {
       prev.map((t) => {
         if (t.id === order.tableId) {
           const updated: RestaurantTable = { ...t, status: 'available', activeOrderId: undefined };
-          persistTableToCloud(updated).catch(() => {});
           void saveLocalDoc('tables', updated.id, updated, rbacTokenRef.current);
           return updated;
         }
         if (t.id === dest.id) {
           const updated: RestaurantTable = { ...t, status: 'occupied', activeOrderId: orderId };
-          persistTableToCloud(updated).catch(() => {});
           void saveLocalDoc('tables', updated.id, updated, rbacTokenRef.current);
           return updated;
         }
@@ -2273,7 +2114,6 @@ export default function App() {
 
   const handleAddProduct = (p: MenuProduct) => {
     setProducts((prev) => [p, ...prev]);
-    persistProductToCloud(p).catch(() => {});
     void saveLocalDoc('products', p.id, p, rbacTokenRef.current);
     pushAudit('menu.product_created', 'menu', p.id, `Added dish "${p.name}" to master menu.`);
     setSyncMessage(`Added "${p.name}" to master menu and synced to QR menus.`);
@@ -2286,7 +2126,6 @@ export default function App() {
         if (p.id !== productId) return p;
         const updated = { ...p, ...patch };
         dishName = updated.name;
-        persistProductToCloud(updated).catch(() => {});
         void saveLocalDoc('products', updated.id, updated, rbacTokenRef.current);
         return updated;
       }),
@@ -2298,7 +2137,6 @@ export default function App() {
   const handleDeleteProduct = (productId: string) => {
     const target = products.find((p) => p.id === productId);
     setProducts((prev) => prev.filter((p) => p.id !== productId));
-    deleteProductFromCloud(activeRestaurant.restaurantId, productId).catch(() => {});
     void deleteLocalDoc('products', productId, rbacTokenRef.current);
     pushAudit('menu.product_deleted', 'menu', productId, `Removed dish "${target?.name || productId}" from menu.`);
     setSyncMessage(`Removed "${target?.name || 'dish'}" from master menu.`);
@@ -2306,7 +2144,6 @@ export default function App() {
 
   const handleAddCategory = (c: MenuCategory) => {
     setCategories((prev) => [...prev, c]);
-    persistCategoryToCloud(c).catch(() => {});
     void saveLocalDoc('categories', c.id, c, rbacTokenRef.current);
     pushAudit('menu.category_created', 'menu', c.id, `Added category "${c.name}".`);
     setSyncMessage(`Added category "${c.name}".`);
@@ -2319,7 +2156,6 @@ export default function App() {
         if (c.id !== categoryId) return c;
         const updated = { ...c, ...patch };
         catName = updated.name;
-        persistCategoryToCloud(updated).catch(() => {});
         void saveLocalDoc('categories', updated.id, updated, rbacTokenRef.current);
         return updated;
       }),
@@ -2331,7 +2167,6 @@ export default function App() {
   const handleDeleteCategory = (categoryId: string) => {
     const target = categories.find((c) => c.id === categoryId);
     setCategories((prev) => prev.filter((c) => c.id !== categoryId));
-    deleteCategoryFromCloud(activeRestaurant.restaurantId, categoryId).catch(() => {});
     void deleteLocalDoc('categories', categoryId, rbacTokenRef.current);
     pushAudit('menu.category_deleted', 'menu', categoryId, `Deleted category "${target?.name || categoryId}".`);
     setSyncMessage(`Deleted category "${target?.name || 'category'}".`);
@@ -2341,7 +2176,6 @@ export default function App() {
     if (preview.newCategories.length > 0) {
       setCategories((prev) => [...prev, ...preview.newCategories]);
       for (const c of preview.newCategories) {
-        persistCategoryToCloud(c).catch(() => {});
         void saveLocalDoc('categories', c.id, c, rbacTokenRef.current);
       }
     }
@@ -2351,12 +2185,10 @@ export default function App() {
         const patch = updateMap.get(p.id);
         if (!patch) return p;
         const merged = { ...p, ...patch };
-        persistProductToCloud(merged).catch(() => {});
         void saveLocalDoc('products', merged.id, merged, rbacTokenRef.current);
         return merged;
       });
       for (const created of preview.toCreate) {
-        persistProductToCloud(created).catch(() => {});
         void saveLocalDoc('products', created.id, created, rbacTokenRef.current);
       }
       return [...preview.toCreate, ...updated];
@@ -2416,7 +2248,7 @@ export default function App() {
                   type,
                   note,
                   status: 'open',
-                  createdBy: fbUser?.uid || 'guest',
+                  createdBy: 'guest',
                   createdAtMs: Date.now(),
                 };
                 setServiceRequests((prev) => [reqRecord, ...prev]);
@@ -2530,40 +2362,26 @@ export default function App() {
             })}
           </nav>
 
-          {/* Auth & Cloud Sync Footer */}
+          {/* Staff Session Footer */}
           <div className="p-4 border-t border-slate-800/80 space-y-2.5">
-            {authReady && fbUser ? (
-              <>
-                <div className="text-xs">
-                  <p className="font-medium text-white truncate">{fbUser.displayName || 'Signed In'}</p>
-                  <p className="text-slate-400 truncate">{fbUser.email}</p>
-                </div>
-                <button
-                  type="button"
-                  disabled={syncing}
-                  onClick={handleCloudSeed}
-                  className="w-full inline-flex items-center justify-center gap-1.5 py-2 text-xs font-medium bg-slate-800 text-slate-100 rounded-lg hover:bg-slate-700 disabled:opacity-50"
-                >
-                  <CloudUpload className="w-3.5 h-3.5" />
-                  {syncing ? 'Syncing...' : 'Sync Demo to Cloud'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => logOut()}
-                  className="w-full inline-flex items-center justify-center gap-1.5 py-2 text-xs font-medium text-slate-400 hover:text-white"
-                >
-                  <LogOut className="w-3.5 h-3.5" /> Sign Out
-                </button>
-              </>
-            ) : (
-              <button
-                type="button"
-                onClick={handleSignIn}
-                className="w-full inline-flex items-center justify-center gap-1.5 py-2.5 text-xs font-semibold bg-white text-slate-900 rounded-lg hover:bg-slate-100"
-              >
-                <LogIn className="w-3.5 h-3.5" /> Sign in with Google
-              </button>
-            )}
+            <div className="text-xs">
+              <p className="font-medium text-white truncate">{rbacSession.user.name}</p>
+              <p className="text-slate-400 truncate">@{rbacSession.user.username} · {rbacSession.roles[0]?.name || 'Staff'}</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowChangePassword(true)}
+              className="w-full inline-flex items-center justify-center gap-1.5 py-2 text-xs font-medium bg-slate-800 text-slate-100 rounded-lg hover:bg-slate-700"
+            >
+              <KeyRound className="w-3.5 h-3.5" /> Change Password
+            </button>
+            <button
+              type="button"
+              onClick={handleRbacSignOut}
+              className="w-full inline-flex items-center justify-center gap-1.5 py-2 text-xs font-medium text-slate-400 hover:text-white"
+            >
+              <LogOut className="w-3.5 h-3.5" /> Sign Out
+            </button>
           </div>
         </aside>
 
@@ -2835,6 +2653,7 @@ export default function App() {
                 restaurant={activeRestaurant}
                 orders={filteredOrders}
                 advanced={advanced}
+                authToken={rbacToken}
                 onRecordSettlement={handleRecordSettlement}
               />
             )}
@@ -2891,7 +2710,6 @@ export default function App() {
                         ...ing,
                         stockQty: Math.max(0, Math.round((ing.stockQty - log.qty) * 100) / 100),
                       };
-                      persistIngredientToCloud(updated).catch(() => {});
                       return updated;
                     });
                     return {
@@ -2907,7 +2725,6 @@ export default function App() {
                     ...prev,
                     stockTransfers: [transfer, ...prev.stockTransfers],
                   }));
-                  persistStockTransferToCloud(activeRestaurant.restaurantId, transfer).catch(() => {});
                   pushAudit('inventory.stock_transfer', 'transfer', transfer.id, `Transferred ${transfer.qty}${transfer.unit} ${transfer.ingredientName}.`);
                 }}
                 onCompleteTransfer={(transferId: string) => {
@@ -2915,7 +2732,6 @@ export default function App() {
                     const nextTransfers = prev.stockTransfers.map((tr) => {
                       if (tr.id !== transferId) return tr;
                       const updated = { ...tr, status: 'completed' as const };
-                      persistStockTransferToCloud(activeRestaurant.restaurantId, updated, true).catch(() => {});
                       return updated;
                     });
                     return { ...prev, stockTransfers: nextTransfers };
@@ -2928,7 +2744,6 @@ export default function App() {
                     ingredients: prev.ingredients.map((ing) => {
                       if (ing.id !== ingredientId) return ing;
                       const updated = { ...ing, stockQty: Math.round((ing.stockQty + addQty) * 100) / 100 };
-                      persistIngredientToCloud(updated).catch(() => {});
                       return updated;
                     }),
                   }));
@@ -3051,8 +2866,6 @@ export default function App() {
                     ...prev,
                     shifts: [...prev.shifts, sh1, sh2],
                   }));
-                  persistStaffShiftToCloud(activeRestaurant.restaurantId, sh1).catch(() => {});
-                  persistStaffShiftToCloud(activeRestaurant.restaurantId, sh2).catch(() => {});
                 }}
                 onUpdateShiftBranch={(shiftId, branchId) => {
                   setAdvanced((prev) => ({
@@ -3060,7 +2873,6 @@ export default function App() {
                     shifts: prev.shifts.map((sh) => {
                       if (sh.id !== shiftId) return sh;
                       const updated = { ...sh, branchId };
-                      persistStaffShiftToCloud(activeRestaurant.restaurantId, updated).catch(() => {});
                       return updated;
                     }),
                   }));
@@ -3142,7 +2954,6 @@ export default function App() {
                 }}
                 onCreateBranch={(branch) => {
                   setBranches((prev) => [...prev, branch]);
-                  persistBranchToCloud(branch, true).catch(() => {});
                   void saveLocalDoc('branches', branch.id, branch, rbacTokenRef.current);
                   pushAudit('branch.created', 'restaurant', branch.id, `Connected new branch ${branch.name} (${branch.city}).`);
                   setSyncMessage(`Connected branch "${branch.name}" (${branch.branchCode || branch.city}).`);
@@ -3152,7 +2963,6 @@ export default function App() {
                     prev.map((b) => {
                       if (b.id !== branchId) return b;
                       const updated = { ...b, ...patch };
-                      persistBranchToCloud(updated).catch(() => {});
                       void saveLocalDoc('branches', updated.id, updated, rbacTokenRef.current);
                       return updated;
                     }),
@@ -3164,7 +2974,6 @@ export default function App() {
                     prev.map((r) => {
                       if (r.restaurantId !== activeRestaurant.restaurantId) return r;
                       const updated = { ...r, ...patch };
-                      persistRestaurantStatusToCloud(r.restaurantId, updated.status).catch(() => {});
                       void saveLocalDoc('restaurants', r.restaurantId, updated, rbacTokenRef.current);
                       return updated;
                     }),
@@ -3183,7 +2992,6 @@ export default function App() {
                         ...p,
                         branchAvailability: { ...currentMap, [branchId]: !currentVal },
                       };
-                      persistProductToCloud(updated).catch(() => {});
                       void saveLocalDoc('products', updated.id, updated, rbacTokenRef.current);
                       return updated;
                     }),
@@ -3224,7 +3032,7 @@ export default function App() {
                     type,
                     note,
                     status: 'open',
-                    createdBy: fbUser?.uid || 'guest',
+                    createdBy: 'guest',
                     createdAtMs: Date.now(),
                   };
                   setServiceRequests((prev) => [reqRecord, ...prev]);

@@ -22,13 +22,6 @@ import {
   type RbacSnapshot,
   type RbacUser,
 } from '../lib/rbacCatalog.ts';
-import {
-  deleteRoleFromCloud,
-  persistBranchAccessToCloud,
-  persistRolePermissionsToCloud,
-  persistRoleToCloud,
-  persistUserRoleToCloud,
-} from '../lib/firestoreStore.ts';
 
 interface AdminRolePermissionsProps {
   token: string;
@@ -186,10 +179,9 @@ export function AdminRolePermissions({
         notify('err', json.error || 'Failed to save role permissions.');
         return;
       }
-      void persistRolePermissionsToCloud(selectedRole.id, permsList);
       notify(
         'ok',
-        `Saved permissions for "${selectedRole.name}" and synced to cloud. Staff sessions updated live.`,
+        `Saved permissions for "${selectedRole.name}" to database. Staff sessions updated live.`,
       );
       await fetchSnapshot();
       onRefreshSession();
@@ -221,15 +213,11 @@ export function AdminRolePermissions({
         notify('err', json.error || 'Failed to create role.');
         return;
       }
-      if (json.role) {
-        void persistRoleToCloud(json.role);
-        void persistRolePermissionsToCloud(json.role.id, initialPermissions);
-      }
       setShowCreateRole(false);
       setNewRoleName('');
       setNewRoleDesc('');
       setSelectedRoleId(json.role.id);
-      notify('ok', `Created custom role "${json.role.name}" and saved to cloud.`);
+      notify('ok', `Created custom role "${json.role.name}" and saved to database.`);
       await fetchSnapshot();
     } finally {
       setBusy(false);
@@ -248,7 +236,6 @@ export function AdminRolePermissions({
         notify('err', json.error || 'Failed to delete role.');
         return;
       }
-      void deleteRoleFromCloud(roleId);
       setSelectedRoleId('role-manager');
       notify('ok', `Deleted role "${roleName}".`);
       await fetchSnapshot();
@@ -273,7 +260,6 @@ export function AdminRolePermissions({
         notify('err', json.error || 'Failed to assign role.');
         return;
       }
-      void persistUserRoleToCloud(restaurantId, user.id, primaryRoleId, user.branchIds || []);
       const nextRoleName = snapshot?.roles.find((r) => r.id === primaryRoleId)?.name || 'role';
       notify('ok', `Assigned ${user.name} to ${nextRoleName}.`);
       await fetchSnapshot();
@@ -299,8 +285,6 @@ export function AdminRolePermissions({
         notify('err', json.error || 'Failed to update branch access.');
         return;
       }
-      void persistBranchAccessToCloud(restaurantId, user.id, nextBranchIds);
-      void persistUserRoleToCloud(restaurantId, user.id, user.primaryRoleId, nextBranchIds);
       const label =
         nextBranchIds.length === 0
           ? 'all branches'
@@ -418,7 +402,7 @@ export function AdminRolePermissions({
           <div>
             <h2 className="text-base font-semibold text-slate-900">Role Permissions</h2>
             <p className="text-xs text-slate-500">
-              Configure module access, branch restrictions, and staff login passwords. Changes save to Cloud Firestore and apply live across active sessions.
+              Configure module access, branch restrictions, and staff login passwords. Changes save to the database and apply live across active sessions.
             </p>
           </div>
         </div>

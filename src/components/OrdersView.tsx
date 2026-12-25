@@ -168,7 +168,19 @@ export function OrdersView({
                         {order.tableNumber}
                       </td>
                       <td className="py-3 px-3 min-w-[200px]">
-                        <div className="font-medium text-slate-900">{order.customerName}</div>
+                        <div className="font-medium text-slate-900 flex items-center gap-1.5 flex-wrap">
+                          <span>{order.customerName}</span>
+                          {order.customerPhone && (
+                            <span className="text-xs font-mono font-normal text-slate-500">
+                              · {order.customerPhone}
+                            </span>
+                          )}
+                          {order.whatsappUpdatesConsent && (
+                            <span className="text-[11px] font-medium text-emerald-700">
+                              · WhatsApp Updates
+                            </span>
+                          )}
+                        </div>
                         <div className="text-xs text-slate-500 line-clamp-1">
                           {order.items.map((i) => `${i.quantity}× ${i.name}`).join(', ')}
                         </div>

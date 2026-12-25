@@ -13,6 +13,7 @@ interface SettlementViewProps {
   restaurant: Restaurant;
   orders: OrderRecord[];
   advanced: AdvancedState;
+  authToken?: string;
   onRecordSettlement: (record: SettlementRecord, loyaltyCustomerId?: string) => void;
 }
 
@@ -20,6 +21,7 @@ export function SettlementView({
   restaurant,
   orders,
   advanced,
+  authToken,
   onRecordSettlement,
 }: SettlementViewProps) {
   const activeOrders = useMemo(
@@ -69,7 +71,10 @@ export function SettlementView({
     try {
       const res = await fetch('/api/payments/split-settle', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        },
         body: JSON.stringify({
           restaurantId: restaurant.restaurantId,
           orderId: order.id,

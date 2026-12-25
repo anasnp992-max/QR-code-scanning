@@ -47,7 +47,7 @@ function expand(specs: Partial<Record<RbacModuleKey, RbacAction[]>>): Permission
   return Array.from(new Set(out));
 }
 
-// Normalized 8-table in-memory RBAC repository (mirrors Firestore schema)
+// Normalized 8-table in-memory RBAC repository (persisted to database)
 const permissionsTable: RbacPermission[] = RBAC_MODULES.flatMap((mod) =>
   mod.actions.map((act) => ({
     id: `${mod.key}_${act}`,
@@ -1423,10 +1423,10 @@ export function hydrateRbacFromCloud(
       actorEmail: actor.user.email,
       actorRole: actor.roles[0]?.name || 'Admin',
       restaurantId: 'global',
-      action: 'rbac.cloud_hydrated',
+      action: 'rbac.hydrated',
       targetType: 'role',
-      targetId: 'firestore',
-      summary: `Synced ${appliedRoles} role(s), ${appliedMatrices} matrix(es), and ${appliedAssignments} staff assignment(s) from Cloud Firestore.`,
+      targetId: 'database',
+      summary: `Synced ${appliedRoles} role(s), ${appliedMatrices} matrix(es), and ${appliedAssignments} staff assignment(s) from database.`,
     });
   } else {
     persistRbac();
