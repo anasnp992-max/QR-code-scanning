@@ -1077,6 +1077,10 @@ export function getAiUsageSummary(orgId?: string): {
   };
 }
 
+export function getLocalDbHandle(): DatabaseSync {
+  return ensureDb();
+}
+
 export function closeLocalDb(): void {
   if (!dbInstance) return;
   try {

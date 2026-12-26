@@ -195,8 +195,14 @@ export interface OrderRecord {
   customerId: string;
   customerName: string;
   customerPhone?: string;
+  customerCountryCode?: string;
+  customerWhatsapp?: string;
+  customerEmail?: string;
   whatsappUpdatesConsent?: boolean;
   whatsappConsentAt?: string;
+  whatsappMarketingConsent?: boolean;
+  whatsappMarketingConsentAt?: string;
+  whatsappConsentVersion?: string;
   status: OrderStatus;
   paymentStatus: PaymentStatus;
   paymentMethod?: string;
@@ -264,6 +270,8 @@ export interface OrderRecord {
   itemStatuses?: Record<string, 'pending' | 'preparing' | 'ready' | 'cancelled'>;
   itemStations?: Record<string, KitchenStation>;
   couponCode?: string;
+  loyaltyPointsRedeemed?: number;
+  loyaltyDiscountAmount?: number;
   customerNotifiedAt?: string;
   statusHistory: OrderStatusEntry[];
   createdAtMs: number;

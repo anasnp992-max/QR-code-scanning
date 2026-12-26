@@ -91,7 +91,7 @@ export const customers = pgTable(
     consentSource: text('consent_source'),
     consentUpdatedAtMs: bigint('consent_updated_at_ms', { mode: 'number' }),
     status: text('status').notNull().default('active'),
-    favoriteItemsJson: jsonb('favorite_items_json').$type<string[]>().notNull().default([]),
+    favoriteItemsJson: jsonb('favorite_items_json').$type<Array<{ name: string; count: number }>>().notNull().default([]),
     notes: text('notes'),
     createdAtMs: bigint('created_at_ms', { mode: 'number' }).notNull(),
     updatedAtMs: bigint('updated_at_ms', { mode: 'number' }).notNull(),

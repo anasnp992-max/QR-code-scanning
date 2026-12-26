@@ -64,6 +64,49 @@ import {
   upsertPgDoc,
 } from './server/postgresStore.ts';
 import {
+  addToSuppressionList,
+  adjustLoyaltyPoints,
+  createCampaign,
+  createCustomerPreferenceToken,
+  deleteCoupon,
+  estimateCampaignAudience,
+  getCrmDashboardSummary,
+  getCustomerPreferenceByToken,
+  getCustomerProfile,
+  getLoyaltySettings,
+  getWhatsappSettingsPublic,
+  listAutomationRules,
+  listCampaigns,
+  listCoupons,
+  listCrmCustomers,
+  listMessageLogs,
+  listRecentConsents,
+  listSuppressionList,
+  listTemplates,
+  previewLoyaltyRedemption,
+  recordOrderInCrm,
+  removeFromSuppressionList,
+  saveLoyaltySettings,
+  saveWhatsappSettings,
+  updateAutomationRule,
+  updateCustomerConsent,
+  updateCustomerPreferenceByToken,
+  updateCustomerProfileFields,
+  upsertCoupon,
+  upsertTemplate,
+  validateCouponForOrder,
+} from './server/crmStore.ts';
+import {
+  dispatchOrderLifecycleWhatsapp,
+  launchMarketingCampaign,
+  processDueScheduledCampaigns,
+  processWhatsappWebhookPayload,
+  sendWhatsappTemplateMessage,
+  testWhatsappConnection,
+  verifyWebhookChallenge,
+  verifyWebhookSignature,
+} from './server/whatsappService.ts';
+import {
   AI_AGENT_REGISTRY,
   checkAiRateLimit,
   isAgentAllowedForRole,
@@ -159,7 +202,14 @@ app.use((_req, res, next) => {
   next();
 });
 
-app.use(express.json({ limit: '8mb' }));
+app.use(express.json({
+  limit: '8mb',
+  verify: (req, _res, buf) => {
+    if (req.url?.startsWith('/api/webhooks/whatsapp')) {
+      (req as Request & { rawBody?: Buffer }).rawBody = Buffer.from(buf);
+    }
+  },
+}));
 app.use('/api', rateLimit(180, 60_000));
 
 // ---------- Helpers ----------
@@ -328,8 +378,17 @@ const liveOrderSchema = z.object({
   customerId: z.string().min(1).max(128),
   customerName: z.string().min(1).max(80),
   customerPhone: z.string().max(32).optional(),
+  customerCountryCode: z.string().max(8).optional(),
+  customerWhatsapp: z.string().max(32).optional(),
+  customerEmail: z.string().max(120).optional(),
   whatsappUpdatesConsent: z.boolean().optional(),
   whatsappConsentAt: z.string().max(48).optional(),
+  whatsappMarketingConsent: z.boolean().optional(),
+  whatsappMarketingConsentAt: z.string().max(48).optional(),
+  whatsappConsentVersion: z.string().max(16).optional(),
+  couponCode: z.string().max(40).optional(),
+  loyaltyPointsRedeemed: z.number().int().min(0).max(500_000).optional(),
+  loyaltyDiscountAmount: z.number().min(0).max(500_000).optional(),
   status: orderStatusEnum,
   paymentStatus: z.enum(['unpaid', 'partial', 'paid', 'refunded']).default('unpaid'),
   items: z.array(orderItemSchema).min(1).max(40),
@@ -381,7 +440,6 @@ const liveOrderSchema = z.object({
   rejectedAt: z.string().max(48).optional(),
   itemStatuses: z.record(z.string(), z.enum(['pending', 'preparing', 'ready', 'cancelled'])).optional(),
   itemStations: z.record(z.string(), z.enum(['grill', 'fry', 'main', 'beverage', 'dessert'])).optional(),
-  couponCode: z.string().max(40).optional(),
   statusHistory: z.array(statusHistoryEntrySchema).min(1).max(60),
   createdAtMs: z.number(),
 });
@@ -670,7 +728,7 @@ app.get('/api/orders/live', (req, res) => {
   res.json({ orders: filtered });
 });
 
-app.post('/api/orders/live', (req, res) => {
+app.post('/api/orders/live', async (req, res) => {
   const parsed = liveOrderSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid live order payload.' });
@@ -710,6 +768,29 @@ app.post('/api/orders/live', (req, res) => {
     void upsertPgDoc('orders', order.id, order);
     void syncOrderToPostgres(order);
   }
+  let consentToken: string | undefined;
+  try {
+    const crmResult = await recordOrderInCrm(order);
+    if (crmResult.customerId && order.source === 'qr') {
+      consentToken = await createCustomerPreferenceToken(order.restaurantId, crmResult.customerId);
+    }
+    if (!alreadyExists) {
+      void dispatchOrderLifecycleWhatsapp({
+        restaurantId: order.restaurantId,
+        orderId: order.id,
+        orderNumber: order.orderNumber,
+        customerName: order.customerName,
+        customerPhone: order.customerPhone,
+        customerCountryCode: order.customerCountryCode,
+        customerWhatsapp: order.customerWhatsapp,
+        whatsappUpdatesConsent: order.whatsappUpdatesConsent,
+        totalAmount: order.totalAmount,
+        eventKey: 'order_confirmed',
+      }).catch((err) => console.warn('[whatsapp] Order confirmed send error:', err));
+    }
+  } catch (err) {
+    console.warn('[crm] Order sync error:', err);
+  }
   broadcastOrderEvent(order.restaurantId, 'order:created', order);
   if (!alreadyExists) {
     if (isQrOrKiosk) {
@@ -739,7 +820,7 @@ app.post('/api/orders/live', (req, res) => {
       });
     }
   }
-  res.status(201).json({ order });
+  res.status(201).json({ order, ...(consentToken ? { consentToken } : {}) });
 });
 
 // Shared RBAC transition role validator for waiter-mediated QR ordering
@@ -1023,6 +1104,35 @@ function executeOrderTransition(req: Request, res: Response, forcedNextStatus?: 
     void upsertPgDoc('orders', updated.id, updated);
     void syncOrderToPostgres(updated);
   }
+  void recordOrderInCrm(updated)
+    .then(() => {
+      const eventMap: Record<string, 'order_accepted' | 'food_preparing' | 'food_ready' | 'order_completed'> = {
+        accepted_by_kitchen: 'order_accepted',
+        accepted: 'order_accepted',
+        preparing: 'food_preparing',
+        ready: 'food_ready',
+        completed: 'order_completed',
+      };
+      const ev = eventMap[updated.status];
+      if (ev && updated.status !== current.status) {
+        return dispatchOrderLifecycleWhatsapp({
+          restaurantId: updated.restaurantId,
+          orderId: updated.id,
+          orderNumber: updated.orderNumber,
+          customerName: updated.customerName,
+          customerPhone: updated.customerPhone,
+          customerCountryCode: updated.customerCountryCode,
+          customerWhatsapp: updated.customerWhatsapp,
+          whatsappUpdatesConsent: updated.whatsappUpdatesConsent,
+          totalAmount: updated.totalAmount,
+          estimatedPrepMinutes: updated.estimatedPrepMinutes,
+          waiterName: updated.assignedWaiterName,
+          eventKey: ev,
+        });
+      }
+      return undefined;
+    })
+    .catch((err) => console.warn('[crm] Order transition sync error:', err));
   broadcastOrderEvent(restaurantId, 'order:updated', updated);
   routeOrderTransitionNotifications(restaurantId, current.status, updated);
 
@@ -1105,6 +1215,8 @@ app.patch('/api/orders/live/:orderId', (req, res) => {
   const existingIdx = list.findIndex((o) => o.id === orderId);
   const existingOrder = existingIdx >= 0 ? list[existingIdx] : fallbackOrder;
   const prevStatus = existingOrder?.status;
+  const prevPaymentStatus = existingOrder?.paymentStatus;
+  const prevEta = existingOrder?.estimatedPrepMinutes;
 
   if (existingOrder && parsed.data.status && parsed.data.status !== prevStatus) {
     if (!canTransitionOrderStatus(existingOrder.status, parsed.data.status)) {
@@ -1158,6 +1270,46 @@ app.patch('/api/orders/live/:orderId', (req, res) => {
     void upsertPgDoc('orders', updated.id, updated);
     void syncOrderToPostgres(updated);
   }
+  void recordOrderInCrm(updated)
+    .then(() => {
+      const eventMap: Record<string, 'order_accepted' | 'food_preparing' | 'food_ready' | 'order_completed'> = {
+        accepted_by_kitchen: 'order_accepted',
+        accepted: 'order_accepted',
+        preparing: 'food_preparing',
+        ready: 'food_ready',
+        completed: 'order_completed',
+      };
+      const ev = eventMap[updated.status];
+      const baseParams = {
+        restaurantId: updated.restaurantId,
+        orderId: updated.id,
+        orderNumber: updated.orderNumber,
+        customerName: updated.customerName,
+        customerPhone: updated.customerPhone,
+        customerCountryCode: updated.customerCountryCode,
+        customerWhatsapp: updated.customerWhatsapp,
+        whatsappUpdatesConsent: updated.whatsappUpdatesConsent,
+        totalAmount: updated.totalAmount,
+        estimatedPrepMinutes: updated.estimatedPrepMinutes,
+        waiterName: updated.assignedWaiterName,
+      };
+      const tasks: Promise<void>[] = [];
+      if (ev && updated.status !== prevStatus) {
+        tasks.push(dispatchOrderLifecycleWhatsapp({ ...baseParams, eventKey: ev }));
+      }
+      if (updated.paymentStatus === 'paid' && prevPaymentStatus !== 'paid') {
+        tasks.push(dispatchOrderLifecycleWhatsapp({ ...baseParams, eventKey: 'payment_confirmed' }));
+      }
+      if (
+        updated.estimatedPrepMinutes &&
+        prevEta &&
+        updated.estimatedPrepMinutes !== prevEta
+      ) {
+        tasks.push(dispatchOrderLifecycleWhatsapp({ ...baseParams, eventKey: 'prep_time_updated' }));
+      }
+      return tasks.length > 0 ? Promise.all(tasks) : undefined;
+    })
+    .catch((err) => console.warn('[crm] Order patch sync error:', err));
   broadcastOrderEvent(restaurantId, 'order:updated', updated);
   routeOrderTransitionNotifications(restaurantId, prevStatus, updated);
 
@@ -2617,6 +2769,712 @@ app.post('/api/db/postgres/init', (req, res) => {
     });
 });
 
+// ---------- CRM, Loyalty, Coupons & Meta WhatsApp Business Cloud API ----------
+function getCrmActor(req: Request) {
+  return (req as Request & { rbac: NonNullable<ReturnType<typeof resolveEffectiveSession>> }).rbac;
+}
+
+function csvSafeCell(val: unknown): string {
+  const s = String(val ?? '');
+  const trimmed = s.replace(/\r?\n/g, ' ');
+  const neutralized = /^[=+\-@\t\r]/.test(trimmed) ? `'${trimmed}` : trimmed;
+  return `"${neutralized.replace(/"/g, '""')}"`;
+}
+
+// Public coupon validation endpoint for QR checkout
+app.post('/api/crm/coupons/validate', rateLimit(60, 60_000), async (req, res) => {
+  const parsed = z.object({
+    restaurantId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+    code: z.string().min(1).max(40),
+    subtotal: z.number().min(0).max(1_000_000),
+  }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ valid: false, discountAmount: 0, message: 'Invalid coupon check payload.' });
+    return;
+  }
+  try {
+    const result = await validateCouponForOrder(parsed.data.restaurantId, parsed.data.code, parsed.data.subtotal);
+    res.json(result);
+  } catch (err) {
+    console.error('[crm] Coupon validation error:', err);
+    res.status(500).json({ valid: false, discountAmount: 0, message: 'Unable to validate coupon.' });
+  }
+});
+
+// Public loyalty balance preview endpoint for QR checkout (returns points/rules only — no PII)
+app.post('/api/crm/loyalty/preview', rateLimit(40, 60_000), async (req, res) => {
+  const parsed = z.object({
+    restaurantId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+    phone: z.string().min(6).max(32),
+    countryCode: z.string().max(8).default('+91'),
+    subtotal: z.number().min(0).max(1_000_000),
+  }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid loyalty lookup payload.' });
+    return;
+  }
+  try {
+    const result = await previewLoyaltyRedemption(
+      parsed.data.restaurantId,
+      parsed.data.phone,
+      parsed.data.countryCode,
+      parsed.data.subtotal,
+    );
+    res.json(result);
+  } catch (err) {
+    console.error('[crm] Loyalty preview error:', err);
+    res.status(500).json({ error: 'Unable to check loyalty points right now.' });
+  }
+});
+
+// Public self-service consent preferences endpoints (token-authenticated, masked phone only)
+app.get('/api/crm/preferences', rateLimit(60, 60_000), async (req, res) => {
+  const token = typeof req.query.token === 'string' ? req.query.token.trim() : '';
+  if (!token) {
+    res.status(400).json({ error: 'Preference token is required.' });
+    return;
+  }
+  try {
+    const pref = await getCustomerPreferenceByToken(token);
+    if (!pref) {
+      res.status(404).json({ error: 'Preference link is invalid or expired.' });
+      return;
+    }
+    res.json(pref);
+  } catch (err) {
+    console.error('[crm] Preference fetch error:', err);
+    res.status(500).json({ error: 'Unable to load preferences.' });
+  }
+});
+
+app.post('/api/crm/preferences', rateLimit(30, 60_000), async (req, res) => {
+  const parsed = z.object({
+    token: z.string().min(16).max(128),
+    marketingConsent: z.boolean().optional(),
+    transactionalConsent: z.boolean().optional(),
+  }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid preference update payload.' });
+    return;
+  }
+  try {
+    const pref = await updateCustomerPreferenceByToken(parsed.data.token, {
+      marketingConsent: parsed.data.marketingConsent,
+      transactionalConsent: parsed.data.transactionalConsent,
+    });
+    if (!pref) {
+      res.status(404).json({ error: 'Preference link is invalid or expired.' });
+      return;
+    }
+    res.json(pref);
+  } catch (err) {
+    console.error('[crm] Preference update error:', err);
+    res.status(500).json({ error: 'Unable to update preferences.' });
+  }
+});
+
+// Public Meta WhatsApp Business Platform Webhook (GET verification + POST signed callbacks)
+app.get('/api/webhooks/whatsapp', async (req, res) => {
+  const mode = typeof req.query['hub.mode'] === 'string' ? req.query['hub.mode'] : '';
+  const token = typeof req.query['hub.verify_token'] === 'string' ? req.query['hub.verify_token'] : '';
+  const challenge = typeof req.query['hub.challenge'] === 'string' ? req.query['hub.challenge'] : '';
+  if (mode !== 'subscribe' || !challenge) {
+    res.status(400).send('Invalid webhook verification request.');
+    return;
+  }
+  const ok = await verifyWebhookChallenge(token);
+  if (!ok) {
+    res.status(403).send('Forbidden');
+    return;
+  }
+  res.status(200).send(challenge);
+});
+
+app.post('/api/webhooks/whatsapp', async (req, res) => {
+  const rawBody = (req as Request & { rawBody?: Buffer }).rawBody;
+  const signature = typeof req.headers['x-hub-signature-256'] === 'string' ? req.headers['x-hub-signature-256'] : undefined;
+  const check = await verifyWebhookSignature(rawBody, signature);
+  if (!check.valid) {
+    res.status(401).json({ error: 'Invalid webhook signature.' });
+    return;
+  }
+  try {
+    await processWhatsappWebhookPayload(req.body, check.matchedRestaurantId);
+    res.status(200).json({ received: true });
+  } catch (err) {
+    console.error('[whatsapp] Webhook processing error:', err);
+    res.status(500).json({ error: 'Webhook processing error.' });
+  }
+});
+
+app.get('/api/crm/summary', requireRbac('customer_management', 'view'), async (req, res) => {
+  const restaurantId = typeof req.query.restaurantId === 'string' ? req.query.restaurantId.trim() : '';
+  const actor = getCrmActor(req);
+  if (!restaurantId || !canAccessRestaurant(actor, restaurantId)) {
+    res.status(403).json({ error: 'Access denied for this restaurant.' });
+    return;
+  }
+  try {
+    const summary = await getCrmDashboardSummary(restaurantId);
+    res.json(summary);
+  } catch (err) {
+    console.error('[crm] Summary error:', err);
+    res.status(500).json({ error: 'Failed to load CRM summary.' });
+  }
+});
+
+app.get('/api/crm/customers', requireRbac('customer_management', 'view'), async (req, res) => {
+  const restaurantId = typeof req.query.restaurantId === 'string' ? req.query.restaurantId.trim() : '';
+  const actor = getCrmActor(req);
+  if (!restaurantId || !canAccessRestaurant(actor, restaurantId)) {
+    res.status(403).json({ error: 'Access denied for this restaurant.' });
+    return;
+  }
+  try {
+    const data = await listCrmCustomers({
+      restaurantId,
+      search: typeof req.query.search === 'string' ? req.query.search : undefined,
+      segment: typeof req.query.segment === 'string' ? req.query.segment : undefined,
+      marketingConsent: req.query.marketingConsent === 'granted' || req.query.marketingConsent === 'declined' ? req.query.marketingConsent : 'all',
+      page: Number(req.query.page) || 1,
+      pageSize: Number(req.query.pageSize) || 25,
+    });
+    res.json(data);
+  } catch (err) {
+    console.error('[crm] List customers error:', err);
+    res.status(500).json({ error: 'Failed to load customers.' });
+  }
+});
+
+app.get('/api/crm/customers/export', requireRbac('customer_management', 'export'), async (req, res) => {
+  const restaurantId = typeof req.query.restaurantId === 'string' ? req.query.restaurantId.trim() : '';
+  const actor = getCrmActor(req);
+  if (!restaurantId || !canAccessRestaurant(actor, restaurantId)) {
+    res.status(403).json({ error: 'Access denied for this restaurant.' });
+    return;
+  }
+  try {
+    const { customers } = await listCrmCustomers({ restaurantId, page: 1, pageSize: 5000 });
+    const header = ['Customer ID', 'Name', 'Country Code', 'Mobile', 'WhatsApp', 'Email', 'Segment', 'Orders', 'Total Spending', 'Loyalty Points', 'Transactional Consent', 'Marketing Consent', 'Suppressed'];
+    const lines = [header.map(csvSafeCell).join(',')];
+    for (const c of customers) {
+      lines.push([
+        c.id,
+        c.customerName,
+        c.countryCode,
+        c.mobileE164,
+        c.whatsappE164 || '',
+        c.email || '',
+        c.segment,
+        c.totalOrders,
+        c.totalSpending,
+        c.loyaltyPoints,
+        c.transactionalConsent ? 'granted' : 'not_granted',
+        c.marketingConsent ? 'granted' : 'not_granted',
+        c.suppressed ? 'yes' : 'no',
+      ].map(csvSafeCell).join(','));
+    }
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="customers-${restaurantId}.csv"`);
+    res.send(lines.join('\n'));
+  } catch (err) {
+    console.error('[crm] Export error:', err);
+    res.status(500).json({ error: 'Failed to export customers.' });
+  }
+});
+
+app.get('/api/crm/customers/:customerId', requireRbac('customer_management', 'view'), async (req, res) => {
+  const restaurantId = typeof req.query.restaurantId === 'string' ? req.query.restaurantId.trim() : '';
+  const actor = getCrmActor(req);
+  if (!restaurantId || !canAccessRestaurant(actor, restaurantId)) {
+    res.status(403).json({ error: 'Access denied for this restaurant.' });
+    return;
+  }
+  try {
+    const profile = await getCustomerProfile(restaurantId, req.params.customerId);
+    if (!profile) {
+      res.status(404).json({ error: 'Customer not found.' });
+      return;
+    }
+    res.json(profile);
+  } catch (err) {
+    console.error('[crm] Customer profile error:', err);
+    res.status(500).json({ error: 'Failed to load customer profile.' });
+  }
+});
+
+app.patch('/api/crm/customers/:customerId', requireRbac('customer_management', 'edit'), async (req, res) => {
+  const parsed = z.object({
+    restaurantId: z.string().min(1).max(128),
+    birthdayMmdd: z.string().max(10).nullable().optional(),
+    notes: z.string().max(500).nullable().optional(),
+  }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid customer profile payload.' });
+    return;
+  }
+  const actor = getCrmActor(req);
+  if (!canAccessRestaurant(actor, parsed.data.restaurantId)) {
+    res.status(403).json({ error: 'Access denied.' });
+    return;
+  }
+  const ok = await updateCustomerProfileFields(parsed.data.restaurantId, req.params.customerId, {
+    birthdayMmdd: parsed.data.birthdayMmdd,
+    notes: parsed.data.notes,
+  });
+  if (!ok) {
+    res.status(404).json({ error: 'Customer not found.' });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/crm/customers/:customerId/consent', requireRbac('customer_management', 'edit'), async (req, res) => {
+  const parsed = z.object({
+    restaurantId: z.string().min(1).max(128),
+    consentType: z.enum(['transactional', 'marketing']),
+    status: z.enum(['granted', 'withdrawn']),
+  }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid consent update payload.' });
+    return;
+  }
+  const actor = getCrmActor(req);
+  if (!canAccessRestaurant(actor, parsed.data.restaurantId)) {
+    res.status(403).json({ error: 'Access denied.' });
+    return;
+  }
+  const ok = await updateCustomerConsent({
+    restaurantId: parsed.data.restaurantId,
+    customerId: req.params.customerId,
+    consentType: parsed.data.consentType,
+    status: parsed.data.status,
+    source: `admin:${actor.user.username}`,
+  });
+  if (!ok) {
+    res.status(404).json({ error: 'Customer not found.' });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/crm/customers/:customerId/loyalty/adjust', requireRbac('customer_management', 'edit'), async (req, res) => {
+  const parsed = z.object({
+    restaurantId: z.string().min(1).max(128),
+    pointsDelta: z.number().int().min(-50_000).max(50_000).refine((v) => v !== 0),
+    summary: z.string().min(2).max(200),
+  }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid loyalty adjustment payload.' });
+    return;
+  }
+  const actor = getCrmActor(req);
+  if (!canAccessRestaurant(actor, parsed.data.restaurantId)) {
+    res.status(403).json({ error: 'Access denied.' });
+    return;
+  }
+  const result = await adjustLoyaltyPoints({
+    restaurantId: parsed.data.restaurantId,
+    customerId: req.params.customerId,
+    pointsDelta: parsed.data.pointsDelta,
+    txType: 'manual_adjust',
+    idempotencyKey: `manual:${req.params.customerId}:${Date.now()}:${crypto.randomBytes(3).toString('hex')}`,
+    summary: parsed.data.summary,
+    actorId: actor.user.id,
+  });
+  res.json(result);
+});
+
+app.get('/api/crm/loyalty/settings', requireRbac('customer_management', 'view'), async (req, res) => {
+  const restaurantId = typeof req.query.restaurantId === 'string' ? req.query.restaurantId.trim() : '';
+  const actor = getCrmActor(req);
+  if (!restaurantId || !canAccessRestaurant(actor, restaurantId)) {
+    res.status(403).json({ error: 'Access denied.' });
+    return;
+  }
+  res.json(await getLoyaltySettings(restaurantId));
+});
+
+app.put('/api/crm/loyalty/settings', requireRbac('customer_management', 'edit'), async (req, res) => {
+  const parsed = z.object({
+    restaurantId: z.string().min(1).max(128),
+    enabled: z.boolean(),
+    spendUnitAmount: z.number().min(1).max(100_000),
+    pointsPerUnit: z.number().int().min(1).max(1000),
+    redeemPointsUnit: z.number().int().min(1).max(10_000),
+    redeemDiscountAmount: z.number().min(1).max(100_000),
+    minRedeemPoints: z.number().int().min(1).max(100_000),
+    welcomeBonusPoints: z.number().int().min(0).max(10_000),
+    milestoneOrderCount: z.number().int().min(0).max(100),
+    milestoneBonusPoints: z.number().int().min(0).max(10_000),
+    pointsExpiryDays: z.number().int().min(0).max(3650),
+  }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid loyalty settings payload.' });
+    return;
+  }
+  const actor = getCrmActor(req);
+  if (!canAccessRestaurant(actor, parsed.data.restaurantId)) {
+    res.status(403).json({ error: 'Access denied.' });
+    return;
+  }
+  const { restaurantId, ...rest } = parsed.data;
+  res.json(await saveLoyaltySettings(restaurantId, rest, actor.user.id));
+});
+
+app.get('/api/crm/coupons', requireRbac('customer_management', 'view'), async (req, res) => {
+  const restaurantId = typeof req.query.restaurantId === 'string' ? req.query.restaurantId.trim() : '';
+  const actor = getCrmActor(req);
+  if (!restaurantId || !canAccessRestaurant(actor, restaurantId)) {
+    res.status(403).json({ error: 'Access denied.' });
+    return;
+  }
+  res.json({ coupons: await listCoupons(restaurantId) });
+});
+
+app.post('/api/crm/coupons', requireRbac('customer_management', 'create'), async (req, res) => {
+  const parsed = z.object({
+    id: z.string().max(128).optional(),
+    restaurantId: z.string().min(1).max(128),
+    code: z.string().min(2).max(40),
+    title: z.string().min(2).max(120),
+    discountType: z.enum(['percent', 'flat']),
+    discountValue: z.number().positive().max(100_000),
+    minOrderAmount: z.number().min(0).max(1_000_000).default(0),
+    maxDiscountAmount: z.number().positive().max(1_000_000).nullable().optional(),
+    usageLimitTotal: z.number().int().positive().max(1_000_000).nullable().optional(),
+    usageLimitPerCustomer: z.number().int().positive().max(100).default(1),
+    validFromMs: z.number().nullable().optional(),
+    validUntilMs: z.number().nullable().optional(),
+    targetSegment: z.string().max(40).nullable().optional(),
+    active: z.boolean().default(true),
+  }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid coupon payload.' });
+    return;
+  }
+  const actor = getCrmActor(req);
+  if (!canAccessRestaurant(actor, parsed.data.restaurantId)) {
+    res.status(403).json({ error: 'Access denied.' });
+    return;
+  }
+  const { restaurantId, ...rest } = parsed.data;
+  const saved = await upsertCoupon(restaurantId, {
+    ...rest,
+    maxDiscountAmount: rest.maxDiscountAmount ?? null,
+    usageLimitTotal: rest.usageLimitTotal ?? null,
+    validFromMs: rest.validFromMs ?? null,
+    validUntilMs: rest.validUntilMs ?? null,
+    targetSegment: rest.targetSegment ?? null,
+  });
+  res.status(201).json({ coupon: saved });
+});
+
+app.delete('/api/crm/coupons/:couponId', requireRbac('customer_management', 'delete'), async (req, res) => {
+  const restaurantId = typeof req.query.restaurantId === 'string' ? req.query.restaurantId.trim() : '';
+  const actor = getCrmActor(req);
+  if (!restaurantId || !canAccessRestaurant(actor, restaurantId)) {
+    res.status(403).json({ error: 'Access denied.' });
+    return;
+  }
+  await deleteCoupon(restaurantId, req.params.couponId);
+  res.json({ ok: true });
+});
+
+app.get('/api/crm/consents', requireRbac('customer_management', 'view'), async (req, res) => {
+  const restaurantId = typeof req.query.restaurantId === 'string' ? req.query.restaurantId.trim() : '';
+  const actor = getCrmActor(req);
+  if (!restaurantId || !canAccessRestaurant(actor, restaurantId)) {
+    res.status(403).json({ error: 'Access denied.' });
+    return;
+  }
+  res.json({ consents: await listRecentConsents(restaurantId, 150) });
+});
+
+app.get('/api/crm/whatsapp/settings', requireRbac('customer_management', 'view'), async (req, res) => {
+  const restaurantId = typeof req.query.restaurantId === 'string' ? req.query.restaurantId.trim() : '';
+  const actor = getCrmActor(req);
+  if (!restaurantId || !canAccessRestaurant(actor, restaurantId)) {
+    res.status(403).json({ error: 'Access denied.' });
+    return;
+  }
+  res.json(await getWhatsappSettingsPublic(restaurantId));
+});
+
+app.put('/api/crm/whatsapp/settings', requireRbac('settings', 'edit'), async (req, res) => {
+  const parsed = z.object({
+    restaurantId: z.string().min(1).max(128),
+    enabled: z.boolean(),
+    phoneNumberId: z.string().max(80).default(''),
+    wabaId: z.string().max(80).default(''),
+    graphApiVersion: z.string().max(12).default('v22.0'),
+    accessToken: z.string().max(1000).optional(),
+    appSecret: z.string().max(300).optional(),
+    webhookVerifyToken: z.string().max(300).optional(),
+    clearAccessToken: z.boolean().optional(),
+    clearAppSecret: z.boolean().optional(),
+    clearWebhookVerifyToken: z.boolean().optional(),
+  }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid WhatsApp settings payload.' });
+    return;
+  }
+  const actor = getCrmActor(req);
+  if (!canAccessRestaurant(actor, parsed.data.restaurantId)) {
+    res.status(403).json({ error: 'Access denied.' });
+    return;
+  }
+  const { restaurantId, ...rest } = parsed.data;
+  res.json(await saveWhatsappSettings(restaurantId, rest, actor.user.id));
+});
+
+app.post('/api/crm/whatsapp/test-connection', requireRbac('settings', 'edit'), async (req, res) => {
+  const restaurantId = typeof req.body?.restaurantId === 'string' ? req.body.restaurantId.trim() : '';
+  const actor = getCrmActor(req);
+  if (!restaurantId || !canAccessRestaurant(actor, restaurantId)) {
+    res.status(403).json({ error: 'Access denied.' });
+    return;
+  }
+  res.json(await testWhatsappConnection(restaurantId));
+});
+
+app.post('/api/crm/whatsapp/send-test', requireRbac('customer_management', 'approve'), async (req, res) => {
+  const parsed = z.object({
+    restaurantId: z.string().min(1).max(128),
+    toPhone: z.string().min(8).max(24),
+    templateName: z.string().min(1).max(80),
+    languageCode: z.string().max(12).default('en'),
+    bodyParameters: z.array(z.string().max(160)).max(6).optional(),
+  }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid test message payload.' });
+    return;
+  }
+  const actor = getCrmActor(req);
+  if (!canAccessRestaurant(actor, parsed.data.restaurantId)) {
+    res.status(403).json({ error: 'Access denied.' });
+    return;
+  }
+  const result = await sendWhatsappTemplateMessage({
+    restaurantId: parsed.data.restaurantId,
+    toPhone: parsed.data.toPhone,
+    messageCategory: 'transactional',
+    eventKey: 'admin_test',
+    templateName: parsed.data.templateName,
+    languageCode: parsed.data.languageCode,
+    bodyParameters: parsed.data.bodyParameters,
+    idempotencyKey: `test:${Date.now()}:${crypto.randomBytes(3).toString('hex')}`,
+    skipConsentCheckForTest: true,
+  });
+  res.json(result);
+});
+
+app.get('/api/crm/whatsapp/templates', requireRbac('customer_management', 'view'), async (req, res) => {
+  const restaurantId = typeof req.query.restaurantId === 'string' ? req.query.restaurantId.trim() : '';
+  const actor = getCrmActor(req);
+  if (!restaurantId || !canAccessRestaurant(actor, restaurantId)) {
+    res.status(403).json({ error: 'Access denied.' });
+    return;
+  }
+  res.json({ templates: await listTemplates(restaurantId) });
+});
+
+app.post('/api/crm/whatsapp/templates', requireRbac('customer_management', 'edit'), async (req, res) => {
+  const parsed = z.object({
+    id: z.string().max(128).optional(),
+    restaurantId: z.string().min(1).max(128),
+    templateName: z.string().min(2).max(80),
+    language: z.string().min(2).max(12).default('en'),
+    category: z.enum(['UTILITY', 'MARKETING', 'AUTHENTICATION']),
+    eventKey: z.string().max(60).nullable().optional(),
+    bodyPreview: z.string().min(4).max(1000),
+    variables: z.array(z.string().max(40)).max(10).default([]),
+    approvalStatus: z.enum(['approved', 'pending', 'rejected']).default('pending'),
+    active: z.boolean().default(true),
+  }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid template payload.' });
+    return;
+  }
+  const actor = getCrmActor(req);
+  if (!canAccessRestaurant(actor, parsed.data.restaurantId)) {
+    res.status(403).json({ error: 'Access denied.' });
+    return;
+  }
+  const { restaurantId, ...rest } = parsed.data;
+  res.status(201).json({ template: await upsertTemplate(restaurantId, { ...rest, eventKey: rest.eventKey ?? null }) });
+});
+
+app.get('/api/crm/whatsapp/campaigns', requireRbac('customer_management', 'view'), async (req, res) => {
+  const restaurantId = typeof req.query.restaurantId === 'string' ? req.query.restaurantId.trim() : '';
+  const actor = getCrmActor(req);
+  if (!restaurantId || !canAccessRestaurant(actor, restaurantId)) {
+    res.status(403).json({ error: 'Access denied.' });
+    return;
+  }
+  res.json({ campaigns: await listCampaigns(restaurantId) });
+});
+
+app.post('/api/crm/whatsapp/campaigns/estimate', requireRbac('customer_management', 'view'), async (req, res) => {
+  const parsed = z.object({
+    restaurantId: z.string().min(1).max(128),
+    segments: z.array(z.string().max(40)).max(10).optional(),
+    minSpend: z.number().min(0).optional(),
+    minOrders: z.number().int().min(0).optional(),
+    inactiveDays: z.number().int().min(0).optional(),
+  }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid audience filter.' });
+    return;
+  }
+  const actor = getCrmActor(req);
+  if (!canAccessRestaurant(actor, parsed.data.restaurantId)) {
+    res.status(403).json({ error: 'Access denied.' });
+    return;
+  }
+  const { restaurantId, ...filter } = parsed.data;
+  const audience = await estimateCampaignAudience(restaurantId, filter);
+  res.json({ count: audience.length });
+});
+
+app.post('/api/crm/whatsapp/campaigns', requireRbac('customer_management', 'create'), async (req, res) => {
+  const parsed = z.object({
+    restaurantId: z.string().min(1).max(128),
+    name: z.string().min(2).max(120),
+    campaignType: z.string().min(2).max(50),
+    templateId: z.string().max(128).nullable().optional(),
+    segmentFilter: z.object({
+      segments: z.array(z.string().max(40)).max(10).optional(),
+      minSpend: z.number().min(0).optional(),
+      minOrders: z.number().int().min(0).optional(),
+      inactiveDays: z.number().int().min(0).optional(),
+    }).default({}),
+    scheduledForMs: z.number().nullable().optional(),
+  }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid campaign payload.' });
+    return;
+  }
+  const actor = getCrmActor(req);
+  if (!canAccessRestaurant(actor, parsed.data.restaurantId)) {
+    res.status(403).json({ error: 'Access denied.' });
+    return;
+  }
+  const campaign = await createCampaign(parsed.data.restaurantId, {
+    name: parsed.data.name,
+    campaignType: parsed.data.campaignType,
+    templateId: parsed.data.templateId ?? null,
+    segmentFilter: parsed.data.segmentFilter,
+    scheduledForMs: parsed.data.scheduledForMs ?? null,
+    createdBy: actor.user.id,
+  });
+  res.status(201).json({ campaign });
+});
+
+app.post('/api/crm/whatsapp/campaigns/:campaignId/launch', requireRbac('customer_management', 'approve'), async (req, res) => {
+  const restaurantId = typeof req.body?.restaurantId === 'string' ? req.body.restaurantId.trim() : '';
+  const actor = getCrmActor(req);
+  if (!restaurantId || !canAccessRestaurant(actor, restaurantId)) {
+    res.status(403).json({ error: 'Access denied.' });
+    return;
+  }
+  const campaigns = await listCampaigns(restaurantId);
+  const campaign = campaigns.find((c) => c.id === req.params.campaignId);
+  if (!campaign) {
+    res.status(404).json({ error: 'Campaign not found.' });
+    return;
+  }
+  const result = await launchMarketingCampaign(restaurantId, campaign, actor.user.id);
+  res.json(result);
+});
+
+app.get('/api/crm/whatsapp/automation-rules', requireRbac('customer_management', 'view'), async (req, res) => {
+  const restaurantId = typeof req.query.restaurantId === 'string' ? req.query.restaurantId.trim() : '';
+  const actor = getCrmActor(req);
+  if (!restaurantId || !canAccessRestaurant(actor, restaurantId)) {
+    res.status(403).json({ error: 'Access denied.' });
+    return;
+  }
+  res.json({ rules: await listAutomationRules(restaurantId) });
+});
+
+app.patch('/api/crm/whatsapp/automation-rules/:ruleId', requireRbac('customer_management', 'edit'), async (req, res) => {
+  const parsed = z.object({
+    restaurantId: z.string().min(1).max(128),
+    enabled: z.boolean().optional(),
+    templateId: z.string().max(128).nullable().optional(),
+    cooldownHours: z.number().int().min(1).max(8760).optional(),
+    maxPerCustomerPer30d: z.number().int().min(1).max(60).optional(),
+  }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid automation rule payload.' });
+    return;
+  }
+  const actor = getCrmActor(req);
+  if (!canAccessRestaurant(actor, parsed.data.restaurantId)) {
+    res.status(403).json({ error: 'Access denied.' });
+    return;
+  }
+  const { restaurantId, ...patch } = parsed.data;
+  const ok = await updateAutomationRule(restaurantId, req.params.ruleId, patch);
+  if (!ok) {
+    res.status(404).json({ error: 'Automation rule not found.' });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+app.get('/api/crm/whatsapp/messages', requireRbac('customer_management', 'view'), async (req, res) => {
+  const restaurantId = typeof req.query.restaurantId === 'string' ? req.query.restaurantId.trim() : '';
+  const actor = getCrmActor(req);
+  if (!restaurantId || !canAccessRestaurant(actor, restaurantId)) {
+    res.status(403).json({ error: 'Access denied.' });
+    return;
+  }
+  res.json({ messages: await listMessageLogs(restaurantId, 150) });
+});
+
+app.get('/api/crm/whatsapp/suppression', requireRbac('customer_management', 'view'), async (req, res) => {
+  const restaurantId = typeof req.query.restaurantId === 'string' ? req.query.restaurantId.trim() : '';
+  const actor = getCrmActor(req);
+  if (!restaurantId || !canAccessRestaurant(actor, restaurantId)) {
+    res.status(403).json({ error: 'Access denied.' });
+    return;
+  }
+  res.json({ suppression: await listSuppressionList(restaurantId) });
+});
+
+app.post('/api/crm/whatsapp/suppression', requireRbac('customer_management', 'edit'), async (req, res) => {
+  const parsed = z.object({
+    restaurantId: z.string().min(1).max(128),
+    whatsappE164: z.string().min(8).max(24),
+    reason: z.string().min(2).max(80).default('manual_opt_out'),
+  }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid suppression entry.' });
+    return;
+  }
+  const actor = getCrmActor(req);
+  if (!canAccessRestaurant(actor, parsed.data.restaurantId)) {
+    res.status(403).json({ error: 'Access denied.' });
+    return;
+  }
+  await addToSuppressionList(parsed.data.restaurantId, parsed.data.whatsappE164, parsed.data.reason, `admin:${actor.user.username}`);
+  res.status(201).json({ ok: true });
+});
+
+app.delete('/api/crm/whatsapp/suppression', requireRbac('customer_management', 'edit'), async (req, res) => {
+  const restaurantId = typeof req.query.restaurantId === 'string' ? req.query.restaurantId.trim() : '';
+  const phone = typeof req.query.whatsappE164 === 'string' ? req.query.whatsappE164.trim() : '';
+  const actor = getCrmActor(req);
+  if (!restaurantId || !phone || !canAccessRestaurant(actor, restaurantId)) {
+    res.status(403).json({ error: 'Access denied.' });
+    return;
+  }
+  await removeFromSuppressionList(restaurantId, phone);
+  res.json({ ok: true });
+});
+
 // ---------- Local SQLite Database REST API ----------
 app.get('/api/local-db/status', (_req, res) => {
   res.json(getLocalDbStats());
@@ -3536,7 +4394,14 @@ async function startServer() {
     console.log(`DineFlow server listening on http://localhost:${PORT}`);
   });
 
+  // Check for due scheduled WhatsApp campaigns every 60 seconds
+  const scheduledCampaignTimer = setInterval(() => {
+    void processDueScheduledCampaigns();
+  }, 60_000);
+  scheduledCampaignTimer.unref();
+
   const shutdown = () => {
+    clearInterval(scheduledCampaignTimer);
     closeLocalDb();
     void closePostgresPool();
     server.close(() => {

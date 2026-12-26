@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ChefHat,
   Clock,
+  Mail,
   MessageCircle,
   Mic,
   Minus,
@@ -54,8 +55,14 @@ interface CustomerMenuViewProps {
     cart: CartItem[];
     customerName: string;
     customerPhone?: string;
+    customerCountryCode?: string;
+    customerWhatsapp?: string;
+    customerEmail?: string;
     whatsappUpdatesConsent?: boolean;
     whatsappConsentAt?: string;
+    whatsappMarketingConsent?: boolean;
+    whatsappMarketingConsentAt?: string;
+    whatsappConsentVersion?: string;
     cookingNotes: string;
     priority?: OrderRecord['priority'];
     scheduledFor?: string;
@@ -63,9 +70,26 @@ interface CustomerMenuViewProps {
     groupParticipants?: string[];
     couponCode?: string;
     discountAmount?: number;
+    loyaltyPointsRedeemed?: number;
+    loyaltyDiscountAmount?: number;
   }) => OrderRecord;
   onRaiseServiceRequest: (type: ServiceRequestRecord['type'], note: string) => void;
 }
+
+const COUNTRY_CODES = [
+  { code: '+91', label: 'India (+91)' },
+  { code: '+971', label: 'UAE (+971)' },
+  { code: '+966', label: 'Saudi Arabia (+966)' },
+  { code: '+1', label: 'US / Canada (+1)' },
+  { code: '+44', label: 'UK (+44)' },
+  { code: '+65', label: 'Singapore (+65)' },
+  { code: '+60', label: 'Malaysia (+60)' },
+  { code: '+61', label: 'Australia (+61)' },
+  { code: '+974', label: 'Qatar (+974)' },
+  { code: '+968', label: 'Oman (+968)' },
+  { code: '+973', label: 'Bahrain (+973)' },
+  { code: '+965', label: 'Kuwait (+965)' },
+] as const;
 
 const TRACKER_STAGES = [
   { key: 'placed', label: 'Order Placed' },
@@ -135,8 +159,22 @@ export function CustomerMenuView({
       return '';
     }
   });
+  const [guestCountryCode, setGuestCountryCode] = useState(() => {
+    if (restaurant.country?.toLowerCase().includes('uae')) return '+971';
+    if (restaurant.country?.toLowerCase().includes('saudi')) return '+966';
+    return '+91';
+  });
+  const [whatsappSameAsMobile, setWhatsappSameAsMobile] = useState(true);
+  const [guestWhatsapp, setGuestWhatsapp] = useState('');
+  const [guestEmail, setGuestEmail] = useState('');
   const [whatsappConsent, setWhatsappConsent] = useState(false);
-  const [checkoutErrors, setCheckoutErrors] = useState<{ name?: string; phone?: string }>({});
+  const [whatsappMarketingConsent, setWhatsappMarketingConsent] = useState(false);
+  const [checkoutErrors, setCheckoutErrors] = useState<{
+    name?: string;
+    phone?: string;
+    whatsapp?: string;
+    email?: string;
+  }>({});
   const [confirmedOrder, setConfirmedOrder] = useState<OrderRecord | null>(null);
   const [cookingNotes, setCookingNotes] = useState('');
   const [placing, setPlacing] = useState(false);
@@ -155,8 +193,35 @@ export function CustomerMenuView({
   const [openGroupSignal, setOpenGroupSignal] = useState(0);
   const [couponInput, setCouponInput] = useState('');
   const [appliedCoupon, setAppliedCoupon] = useState<string | null>(null);
+  const [appliedServerDiscount, setAppliedServerDiscount] = useState<number | null>(null);
   const [couponMessage, setCouponMessage] = useState('');
+  const [loyaltyPreview, setLoyaltyPreview] = useState<{
+    enabled: boolean;
+    availablePoints: number;
+    minRedeemPoints: number;
+    redeemPointsUnit: number;
+    redeemDiscountAmount: number;
+    maxRedeemablePoints: number;
+    maxDiscountAmount: number;
+  } | null>(null);
+  const [loyaltyBusy, setLoyaltyBusy] = useState(false);
+  const [loyaltyApplied, setLoyaltyApplied] = useState(false);
+  const [loyaltyMsg, setLoyaltyMsg] = useState('');
+  const [consentToken, setConsentToken] = useState<string | null>(null);
+  const [withdrawingConsent, setWithdrawingConsent] = useState(false);
+  const [consentWithdrawn, setConsentWithdrawn] = useState(false);
   const prevStatusRef = useRef<{ id: string; status: OrderRecord['status']; eta?: number } | null>(null);
+
+  useEffect(() => {
+    const onToken = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ orderId?: string; token?: string }>).detail;
+      if (detail?.orderId && detail?.token && detail.orderId === placedOrderId) {
+        setConsentToken(detail.token);
+      }
+    };
+    window.addEventListener('dineflow:consent-token', onToken);
+    return () => window.removeEventListener('dineflow:consent-token', onToken);
+  }, [placedOrderId]);
 
   const handleSetGuestName = (nextName: string) => {
     setGuestName(nextName);
@@ -181,7 +246,7 @@ export function CustomerMenuView({
   };
 
   const validateCheckoutFields = (): boolean => {
-    const errors: { name?: string; phone?: string } = {};
+    const errors: { name?: string; phone?: string; whatsapp?: string; email?: string } = {};
     const trimmedName = guestName.trim();
     const trimmedPhone = guestPhone.trim();
     const digitsOnly = trimmedPhone.replace(/\D/g, '');
@@ -194,6 +259,17 @@ export function CustomerMenuView({
       errors.phone = 'Please enter your mobile number.';
     } else if (!/^[+\d\s\-()]+$/.test(trimmedPhone) || digitsOnly.length < 7 || digitsOnly.length > 15) {
       errors.phone = 'Enter a valid mobile number (7–15 digits).';
+    }
+    if (!whatsappSameAsMobile) {
+      const waTrim = guestWhatsapp.trim();
+      const waDigits = waTrim.replace(/\D/g, '');
+      if (!waTrim || !/^[+\d\s\-()]+$/.test(waTrim) || waDigits.length < 7 || waDigits.length > 15) {
+        errors.whatsapp = 'Enter a valid WhatsApp number (7–15 digits).';
+      }
+    }
+    const emailTrim = guestEmail.trim();
+    if (emailTrim && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailTrim)) {
+      errors.email = 'Enter a valid email address or leave it blank.';
     }
     setCheckoutErrors(errors);
     return Object.keys(errors).length === 0;
@@ -321,10 +397,19 @@ export function CustomerMenuView({
     [cart],
   );
   const discountAmount = useMemo(() => {
-    if (!appliedCoupon || !COUPON_RULES[appliedCoupon]) return 0;
+    if (!appliedCoupon) return 0;
+    if (appliedServerDiscount !== null) return Math.min(subtotal, appliedServerDiscount);
+    if (!COUPON_RULES[appliedCoupon]) return 0;
     return COUPON_RULES[appliedCoupon].calc(subtotal);
-  }, [appliedCoupon, subtotal]);
-  const discountedSubtotal = Math.max(0, subtotal - discountAmount);
+  }, [appliedCoupon, appliedServerDiscount, subtotal]);
+  const loyaltyPointsRedeemed =
+    loyaltyApplied && loyaltyPreview ? loyaltyPreview.maxRedeemablePoints : 0;
+  const loyaltyDiscountAmount =
+    loyaltyApplied && loyaltyPreview
+      ? Math.min(Math.max(0, subtotal - discountAmount), loyaltyPreview.maxDiscountAmount)
+      : 0;
+  const totalDiscountAmount = Math.min(subtotal, discountAmount + loyaltyDiscountAmount);
+  const discountedSubtotal = Math.max(0, subtotal - totalDiscountAmount);
   const tax = useMemo(
     () => calculateLocalTax(discountedSubtotal, restaurant.taxRate, restaurant.currency),
     [discountedSubtotal, restaurant.taxRate, restaurant.currency],
@@ -578,9 +663,39 @@ export function CustomerMenuView({
     window.setTimeout(() => setToast(''), 3500);
   };
 
-  const handleApplyCoupon = () => {
+  const handleApplyCoupon = async () => {
     const code = couponInput.trim().toUpperCase();
     if (!code) return;
+    try {
+      const res = await fetch('/api/crm/coupons/validate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          restaurantId: restaurant.restaurantId,
+          code,
+          subtotal,
+        }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          valid?: boolean;
+          discountAmount?: number;
+          message?: string;
+        };
+        if (data.valid && (data.discountAmount || 0) > 0) {
+          setAppliedCoupon(code);
+          setAppliedServerDiscount(data.discountAmount || 0);
+          setCouponMessage(data.message || `Applied ${code}`);
+          return;
+        }
+        setAppliedCoupon(null);
+        setAppliedServerDiscount(null);
+        setCouponMessage(data.message || 'Invalid coupon code.');
+        return;
+      }
+    } catch {
+      // Fallback to local built-in rules if server unreachable
+    }
     const rule = COUPON_RULES[code];
     if (!rule) {
       setCouponMessage('Invalid coupon. Try FYNTRIC10, WELCOME50, or FEAST15.');
@@ -592,6 +707,7 @@ export function CustomerMenuView({
       return;
     }
     setAppliedCoupon(code);
+    setAppliedServerDiscount(null);
     setCouponMessage(`Applied ${code}: ${rule.label}`);
   };
 
@@ -605,32 +721,50 @@ export function CustomerMenuView({
       }
       const trimmedName = guestName.trim();
       const trimmedPhone = guestPhone.trim();
-      const consentTimestamp = whatsappConsent ? new Date().toISOString() : undefined;
+      const formattedMobile = trimmedPhone.startsWith('+') ? trimmedPhone : `${guestCountryCode} ${trimmedPhone}`;
+      const rawWa = whatsappSameAsMobile ? trimmedPhone : guestWhatsapp.trim();
+      const formattedWhatsapp = rawWa.startsWith('+') ? rawWa : `${guestCountryCode} ${rawWa}`;
+      const trimmedEmail = guestEmail.trim();
+      const nowIso = new Date().toISOString();
       const effectivePriority = scheduledFor ? 'scheduled' : orderPriority;
       const createdOrder = onSubmitCustomerOrder({
         cart,
         customerName: trimmedName,
-        customerPhone: trimmedPhone,
+        customerPhone: formattedMobile,
+        customerCountryCode: guestCountryCode,
+        customerWhatsapp: formattedWhatsapp,
+        customerEmail: trimmedEmail || undefined,
         whatsappUpdatesConsent: whatsappConsent,
-        whatsappConsentAt: consentTimestamp,
+        whatsappConsentAt: whatsappConsent ? nowIso : undefined,
+        whatsappMarketingConsent,
+        whatsappMarketingConsentAt: whatsappMarketingConsent ? nowIso : undefined,
+        whatsappConsentVersion: 'v1.0',
         cookingNotes: cookingNotes.trim(),
         priority: effectivePriority,
         scheduledFor: scheduledFor || undefined,
         sourceOverride: kioskMode ? 'kiosk' : 'qr',
         groupParticipants: groupParticipants.length > 0 ? groupParticipants : undefined,
         couponCode: appliedCoupon || undefined,
-        discountAmount: discountAmount > 0 ? discountAmount : undefined,
+        discountAmount: totalDiscountAmount > 0 ? totalDiscountAmount : undefined,
+        loyaltyPointsRedeemed: loyaltyPointsRedeemed > 0 ? loyaltyPointsRedeemed : undefined,
+        loyaltyDiscountAmount: loyaltyDiscountAmount > 0 ? loyaltyDiscountAmount : undefined,
       });
       setPlacedOrderId(createdOrder.id);
       setConfirmedOrder(createdOrder);
+      setConsentToken(null);
+      setConsentWithdrawn(false);
       setCart([]);
       setUpsells([]);
       setGroupParticipants([]);
       setScheduledFor('');
       setOrderPriority('normal');
       setAppliedCoupon(null);
+      setAppliedServerDiscount(null);
       setCouponInput('');
       setCouponMessage('');
+      setLoyaltyApplied(false);
+      setLoyaltyPreview(null);
+      setLoyaltyMsg('');
       setCookingNotes('');
       setCheckoutErrors({});
       setCheckoutStep('confirmed');
@@ -1413,6 +1547,7 @@ export function CustomerMenuView({
                             type="button"
                             onClick={() => {
                               setAppliedCoupon(null);
+                              setAppliedServerDiscount(null);
                               setCouponInput('');
                               setCouponMessage('');
                             }}
@@ -1437,6 +1572,83 @@ export function CustomerMenuView({
                       )}
                     </div>
 
+                    {/* Loyalty Points Redemption */}
+                    <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <div>
+                          <p className="text-xs font-semibold text-slate-900">Loyalty Rewards</p>
+                          <p className="text-[11px] text-slate-500">
+                            Check your points balance using your mobile number above.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={loyaltyBusy || guestPhone.replace(/\D/g, '').length < 6}
+                          onClick={async () => {
+                            setLoyaltyBusy(true);
+                            setLoyaltyMsg('');
+                            try {
+                              const res = await fetch('/api/crm/loyalty/preview', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({
+                                  restaurantId: restaurant.restaurantId,
+                                  phone: guestPhone.trim(),
+                                  countryCode: guestCountryCode,
+                                  subtotal: Math.max(0, subtotal - discountAmount),
+                                }),
+                              });
+                              if (!res.ok) {
+                                setLoyaltyMsg('Unable to check points right now.');
+                                return;
+                              }
+                              const data = await res.json();
+                              setLoyaltyPreview(data);
+                              setLoyaltyApplied(false);
+                              if (!data.enabled) {
+                                setLoyaltyMsg('Loyalty rewards are currently paused.');
+                              } else if (data.maxRedeemablePoints > 0) {
+                                setLoyaltyMsg(
+                                  `${data.availablePoints} pts available — redeem ${data.maxRedeemablePoints} pts for ${formatMoney(data.maxDiscountAmount, restaurant.currency)} off.`,
+                                );
+                              } else {
+                                setLoyaltyMsg(
+                                  `${data.availablePoints} pts available (minimum ${data.minRedeemPoints} pts required to redeem).`,
+                                );
+                              }
+                            } catch {
+                              setLoyaltyMsg('Unable to check points right now.');
+                            } finally {
+                              setLoyaltyBusy(false);
+                            }
+                          }}
+                          className="px-3 py-1.5 text-xs font-semibold border border-violet-300 text-violet-700 bg-white rounded-lg hover:bg-violet-50 disabled:opacity-50 shrink-0"
+                        >
+                          {loyaltyBusy ? 'Checking...' : 'Check Points'}
+                        </button>
+                      </div>
+                      {loyaltyMsg && (
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <span className={loyaltyApplied ? 'text-emerald-700 font-semibold' : 'text-slate-600'}>
+                            {loyaltyMsg}
+                          </span>
+                          {loyaltyPreview && loyaltyPreview.maxRedeemablePoints > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setLoyaltyApplied((v) => !v)}
+                              className={`px-2.5 py-1 rounded-md font-semibold shrink-0 ${
+                                loyaltyApplied
+                                  ? 'bg-slate-200 text-slate-700'
+                                  : 'bg-violet-600 text-white hover:bg-violet-700'
+                              }`}
+                            >
+                              {loyaltyApplied ? 'Remove' : 'Redeem'}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
                     <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-1 text-xs">
                       <div className="flex justify-between text-slate-600">
                         <span>Subtotal</span>
@@ -1446,6 +1658,12 @@ export function CustomerMenuView({
                         <div className="flex justify-between text-emerald-700 font-medium">
                           <span>Discount ({appliedCoupon})</span>
                           <span className="font-mono tabular-nums">-{formatMoney(discountAmount, restaurant.currency)}</span>
+                        </div>
+                      )}
+                      {loyaltyDiscountAmount > 0 && (
+                        <div className="flex justify-between text-emerald-700 font-medium">
+                          <span>Loyalty ({loyaltyPointsRedeemed} pts)</span>
+                          <span className="font-mono tabular-nums">-{formatMoney(loyaltyDiscountAmount, restaurant.currency)}</span>
                         </div>
                       )}
                       {restaurant.currency === 'INR' ? (
@@ -1549,65 +1767,186 @@ export function CustomerMenuView({
                     )}
                   </div>
 
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <div>
+                      <label htmlFor="checkout-country-code" className="block text-xs font-semibold text-slate-800 mb-1">
+                        Country Code
+                      </label>
+                      <select
+                        id="checkout-country-code"
+                        value={guestCountryCode}
+                        onChange={(e) => setGuestCountryCode(e.target.value)}
+                        className="w-full px-2.5 py-2.5 text-sm border border-slate-200 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-violet-500/25"
+                      >
+                        {COUNTRY_CODES.map((c) => (
+                          <option key={c.code} value={c.code}>
+                            {c.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label htmlFor="checkout-customer-phone" className="block text-xs font-semibold text-slate-800 mb-1">
+                        Mobile Number <span className="text-rose-600">*</span>
+                      </label>
+                      <div className="relative">
+                        <Phone className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                        <input
+                          id="checkout-customer-phone"
+                          type="tel"
+                          inputMode="tel"
+                          required
+                          autoComplete="tel"
+                          maxLength={20}
+                          value={guestPhone}
+                          onChange={(e) => handleSetGuestPhone(e.target.value)}
+                          placeholder="98765 43210"
+                          className={`w-full pl-9 pr-3 py-2.5 text-sm border rounded-xl font-mono focus:outline-none focus:ring-2 ${
+                            checkoutErrors.phone
+                              ? 'border-rose-400 focus:ring-rose-500/20 bg-rose-50/40'
+                              : 'border-slate-200 focus:ring-violet-500/25'
+                          }`}
+                        />
+                      </div>
+                      {checkoutErrors.phone && (
+                        <p className="mt-1 text-xs text-rose-600">{checkoutErrors.phone}</p>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Separate WhatsApp Number (defaults to mobile) */}
+                  <div className="space-y-1.5">
+                    <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={whatsappSameAsMobile}
+                        onChange={(e) => setWhatsappSameAsMobile(e.target.checked)}
+                        className="w-3.5 h-3.5 rounded accent-violet-600"
+                      />
+                      WhatsApp number is the same as mobile number
+                    </label>
+                    {!whatsappSameAsMobile && (
+                      <div>
+                        <label htmlFor="checkout-whatsapp-number" className="block text-xs font-semibold text-slate-800 mb-1">
+                          WhatsApp Number <span className="text-rose-600">*</span>
+                        </label>
+                        <div className="relative">
+                          <MessageCircle className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                          <input
+                            id="checkout-whatsapp-number"
+                            type="tel"
+                            inputMode="tel"
+                            maxLength={20}
+                            value={guestWhatsapp}
+                            onChange={(e) => {
+                              setGuestWhatsapp(e.target.value);
+                              setCheckoutErrors((prev) => (prev.whatsapp ? { ...prev, whatsapp: undefined } : prev));
+                            }}
+                            placeholder="98765 43210"
+                            className={`w-full pl-9 pr-3 py-2.5 text-sm border rounded-xl font-mono focus:outline-none focus:ring-2 ${
+                              checkoutErrors.whatsapp
+                                ? 'border-rose-400 focus:ring-rose-500/20 bg-rose-50/40'
+                                : 'border-slate-200 focus:ring-violet-500/25'
+                            }`}
+                          />
+                        </div>
+                        {checkoutErrors.whatsapp && (
+                          <p className="mt-1 text-xs text-rose-600">{checkoutErrors.whatsapp}</p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Optional Email */}
                   <div>
-                    <label htmlFor="checkout-customer-phone" className="block text-xs font-semibold text-slate-800 mb-1">
-                      Mobile Number <span className="text-rose-600">*</span>
+                    <label htmlFor="checkout-customer-email" className="block text-xs font-semibold text-slate-800 mb-1">
+                      Email Address <span className="text-slate-400 font-normal">(optional)</span>
                     </label>
                     <div className="relative">
-                      <Phone className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <Mail className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                       <input
-                        id="checkout-customer-phone"
-                        type="tel"
-                        inputMode="tel"
-                        required
-                        autoComplete="tel"
-                        maxLength={20}
-                        value={guestPhone}
-                        onChange={(e) => handleSetGuestPhone(e.target.value)}
-                        placeholder="+91 98765 43210"
-                        className={`w-full pl-9 pr-3 py-2.5 text-sm border rounded-xl font-mono focus:outline-none focus:ring-2 ${
-                          checkoutErrors.phone
+                        id="checkout-customer-email"
+                        type="email"
+                        autoComplete="email"
+                        maxLength={120}
+                        value={guestEmail}
+                        onChange={(e) => {
+                          setGuestEmail(e.target.value);
+                          setCheckoutErrors((prev) => (prev.email ? { ...prev, email: undefined } : prev));
+                        }}
+                        placeholder="you@example.com"
+                        className={`w-full pl-9 pr-3 py-2.5 text-sm border rounded-xl focus:outline-none focus:ring-2 ${
+                          checkoutErrors.email
                             ? 'border-rose-400 focus:ring-rose-500/20 bg-rose-50/40'
                             : 'border-slate-200 focus:ring-violet-500/25'
                         }`}
                       />
                     </div>
-                    {checkoutErrors.phone && (
-                      <p className="mt-1 text-xs text-rose-600">{checkoutErrors.phone}</p>
+                    {checkoutErrors.email && (
+                      <p className="mt-1 text-xs text-rose-600">{checkoutErrors.email}</p>
                     )}
                   </div>
 
-                  {/* WhatsApp Updates Consent Checkbox */}
-                  <label
-                    htmlFor="checkout-whatsapp-consent"
-                    className={`flex items-start gap-3 p-3.5 rounded-xl border cursor-pointer transition-colors ${
-                      whatsappConsent
-                        ? 'border-emerald-400 bg-emerald-50/80'
-                        : 'border-slate-200 bg-slate-50/70 hover:bg-slate-50'
-                    }`}
-                  >
-                    <input
-                      id="checkout-whatsapp-consent"
-                      type="checkbox"
-                      checked={whatsappConsent}
-                      onChange={(e) => setWhatsappConsent(e.target.checked)}
-                      className="mt-0.5 w-4 h-4 rounded border-slate-300 accent-emerald-600 shrink-0"
-                    />
-                    <div className="min-w-0">
-                      <span className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
-                        <MessageCircle
-                          className={`w-3.5 h-3.5 shrink-0 ${
-                            whatsappConsent ? 'text-emerald-600' : 'text-slate-500'
-                          }`}
-                        />
-                        Receive live order updates on WhatsApp
-                      </span>
-                      <p className="text-[11px] text-slate-600 mt-0.5 leading-relaxed">
-                        I consent to receive order confirmation, prep time ETA, and food-ready alerts on WhatsApp
-                        {guestPhone.trim() ? ` at ${guestPhone.trim()}` : ''}.
-                      </p>
-                    </div>
-                  </label>
+                  {/* Dual Unchecked WhatsApp Consent Checkboxes */}
+                  <div className="space-y-2 pt-1">
+                    <label
+                      htmlFor="checkout-whatsapp-consent"
+                      className={`flex items-start gap-3 p-3 rounded-xl border cursor-pointer transition-colors ${
+                        whatsappConsent
+                          ? 'border-emerald-400 bg-emerald-50/80'
+                          : 'border-slate-200 bg-slate-50/70 hover:bg-slate-50'
+                      }`}
+                    >
+                      <input
+                        id="checkout-whatsapp-consent"
+                        type="checkbox"
+                        checked={whatsappConsent}
+                        onChange={(e) => setWhatsappConsent(e.target.checked)}
+                        className="mt-0.5 w-4 h-4 rounded border-slate-300 accent-emerald-600 shrink-0"
+                      />
+                      <div className="min-w-0">
+                        <span className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                          <MessageCircle
+                            className={`w-3.5 h-3.5 shrink-0 ${
+                              whatsappConsent ? 'text-emerald-600' : 'text-slate-500'
+                            }`}
+                          />
+                          Transactional WhatsApp Updates
+                        </span>
+                        <p className="text-[11px] text-slate-600 mt-0.5 leading-relaxed">
+                          I agree to receive order confirmations, preparation updates, and order-related notifications on WhatsApp.
+                        </p>
+                      </div>
+                    </label>
+
+                    <label
+                      htmlFor="checkout-whatsapp-marketing-consent"
+                      className={`flex items-start gap-3 p-3 rounded-xl border cursor-pointer transition-colors ${
+                        whatsappMarketingConsent
+                          ? 'border-violet-400 bg-violet-50/70'
+                          : 'border-slate-200 bg-slate-50/70 hover:bg-slate-50'
+                      }`}
+                    >
+                      <input
+                        id="checkout-whatsapp-marketing-consent"
+                        type="checkbox"
+                        checked={whatsappMarketingConsent}
+                        onChange={(e) => setWhatsappMarketingConsent(e.target.checked)}
+                        className="mt-0.5 w-4 h-4 rounded border-slate-300 accent-violet-600 shrink-0"
+                      />
+                      <div className="min-w-0">
+                        <span className="text-xs font-semibold text-slate-900">
+                          Promotional WhatsApp Messages <span className="font-normal text-slate-500">(optional)</span>
+                        </span>
+                        <p className="text-[11px] text-slate-600 mt-0.5 leading-relaxed">
+                          I would like to receive restaurant offers, discounts, new menu announcements, and promotional messages on WhatsApp. You can opt out anytime by replying STOP.
+                        </p>
+                      </div>
+                    </label>
+                    <p className="text-[11px] text-slate-500 px-1">
+                      Both options are unchecked by default. Declining promotional messages will never block your order.
+                    </p>
+                  </div>
                 </div>
 
                 {/* Notes, Priority & Scheduled Ordering */}
@@ -1713,8 +2052,20 @@ export function CustomerMenuView({
                       <span className="font-mono font-semibold text-slate-900">{confirmedOrder.customerPhone}</span>
                     </div>
                   )}
+                  {confirmedOrder.customerWhatsapp && confirmedOrder.customerWhatsapp !== confirmedOrder.customerPhone && (
+                    <div className="flex justify-between gap-2">
+                      <span className="text-slate-500">WhatsApp Number</span>
+                      <span className="font-mono font-semibold text-slate-900">{confirmedOrder.customerWhatsapp}</span>
+                    </div>
+                  )}
+                  {confirmedOrder.customerEmail && (
+                    <div className="flex justify-between gap-2">
+                      <span className="text-slate-500">Email</span>
+                      <span className="font-medium text-slate-900 truncate">{confirmedOrder.customerEmail}</span>
+                    </div>
+                  )}
                   <div className="flex justify-between gap-2">
-                    <span className="text-slate-500">WhatsApp Updates</span>
+                    <span className="text-slate-500">Order Updates (WhatsApp)</span>
                     <span
                       className={`font-semibold inline-flex items-center gap-1 ${
                         confirmedOrder.whatsappUpdatesConsent ? 'text-emerald-700' : 'text-slate-500'
@@ -1724,6 +2075,47 @@ export function CustomerMenuView({
                       {confirmedOrder.whatsappUpdatesConsent ? 'Opted in' : 'Not enabled'}
                     </span>
                   </div>
+                  <div className="flex justify-between gap-2">
+                    <span className="text-slate-500">Offers &amp; Promos (WhatsApp)</span>
+                    <span
+                      className={`font-semibold ${
+                        confirmedOrder.whatsappMarketingConsent && !consentWithdrawn ? 'text-violet-700' : 'text-slate-500'
+                      }`}
+                    >
+                      {consentWithdrawn
+                        ? 'Withdrawn'
+                        : confirmedOrder.whatsappMarketingConsent
+                          ? 'Opted in'
+                          : 'Declined'}
+                    </span>
+                  </div>
+                  {confirmedOrder.whatsappMarketingConsent && consentToken && !consentWithdrawn && (
+                    <div className="flex justify-end pt-0.5">
+                      <button
+                        type="button"
+                        disabled={withdrawingConsent}
+                        onClick={async () => {
+                          setWithdrawingConsent(true);
+                          try {
+                            const res = await fetch('/api/crm/preferences', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ token: consentToken, marketingConsent: false }),
+                            });
+                            if (res.ok) {
+                              setConsentWithdrawn(true);
+                              setToast('Marketing WhatsApp consent withdrawn.');
+                            }
+                          } finally {
+                            setWithdrawingConsent(false);
+                          }
+                        }}
+                        className="text-[11px] font-medium text-rose-600 hover:underline disabled:opacity-50"
+                      >
+                        {withdrawingConsent ? 'Updating...' : 'Withdraw marketing consent'}
+                      </button>
+                    </div>
+                  )}
                   <div className="border-t border-slate-200 pt-2 space-y-1">
                     {confirmedOrder.items.map((it, idx) => (
                       <div key={`${it.productId}-${idx}`} className="flex justify-between text-slate-700">

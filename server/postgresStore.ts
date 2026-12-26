@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import { and, desc, eq } from 'drizzle-orm';
 import {
   getPostgresDb,
@@ -6,9 +5,6 @@ import {
   isPostgresConfigured,
 } from '../src/db/index.ts';
 import {
-  customerConsents,
-  customerOrderHistory,
-  customers,
   kvCollections,
   orders,
   rbacState,
@@ -457,12 +453,6 @@ export async function upsertPgRbacState(key: string, payload: unknown): Promise<
   }
 }
 
-function normalizePhoneDigits(phone: string): string {
-  const digits = phone.replace(/\D/g, '');
-  if (!digits) return '';
-  return phone.trim().startsWith('+') ? `+${digits}` : `+${digits}`;
-}
-
 export async function syncOrderToPostgres(order: {
   id: string;
   restaurantId: string;
@@ -526,142 +516,6 @@ export async function syncOrderToPostgres(order: {
           updatedAtMs: now,
         },
       });
-
-    if (order.customerPhone) {
-      const mobileE164 = normalizePhoneDigits(order.customerPhone);
-      if (mobileE164.length >= 8) {
-        const existingCustomerRows = await db
-          .select()
-          .from(customers)
-          .where(
-            and(
-              eq(customers.restaurantId, order.restaurantId),
-              eq(customers.mobileE164, mobileE164),
-            ),
-          )
-          .limit(1);
-
-        const customerId =
-          existingCustomerRows[0]?.id ||
-          `cust-${crypto.createHash('sha256').update(`${order.restaurantId}:${mobileE164}`).digest('hex').slice(0, 16)}`;
-
-        const existingHistoryRows = await db
-          .select({ id: customerOrderHistory.id })
-          .from(customerOrderHistory)
-          .where(
-            and(
-              eq(customerOrderHistory.restaurantId, order.restaurantId),
-              eq(customerOrderHistory.orderId, order.id),
-            ),
-          )
-          .limit(1);
-        const alreadyRecordedOrder = existingHistoryRows.length > 0;
-
-        if (existingCustomerRows.length === 0) {
-          await db
-            .insert(customers)
-            .values({
-              id: customerId,
-              restaurantId: order.restaurantId,
-              customerName: order.customerName,
-              countryCode: '+91',
-              mobileRaw: order.customerPhone,
-              mobileE164,
-              whatsappRaw: order.customerPhone,
-              whatsappE164: mobileE164,
-              firstOrderAtMs: order.createdAtMs,
-              lastOrderAtMs: order.createdAtMs,
-              totalOrders: 1,
-              totalSpending: order.totalAmount,
-              avgOrderValue: order.totalAmount,
-              transactionalConsent: Boolean(order.whatsappUpdatesConsent),
-              marketingConsent: false,
-              consentVersion: 'v1',
-              consentSource: order.source === 'qr' ? 'qr_checkout' : order.source,
-              consentUpdatedAtMs: order.whatsappUpdatesConsent ? now : null,
-              status: 'active',
-              favoriteItemsJson: [],
-              createdAtMs: now,
-              updatedAtMs: now,
-            })
-            .onConflictDoNothing();
-        } else if (!alreadyRecordedOrder) {
-          const prev = existingCustomerRows[0];
-          const nextOrders = prev.totalOrders + 1;
-          const nextSpending = Math.round((prev.totalSpending + order.totalAmount) * 100) / 100;
-          await db
-            .update(customers)
-            .set({
-              customerName: order.customerName || prev.customerName,
-              lastOrderAtMs: Math.max(prev.lastOrderAtMs ?? 0, order.createdAtMs),
-              totalOrders: nextOrders,
-              totalSpending: nextSpending,
-              avgOrderValue: Math.round((nextSpending / nextOrders) * 100) / 100,
-              transactionalConsent: Boolean(order.whatsappUpdatesConsent) || prev.transactionalConsent,
-              consentUpdatedAtMs: order.whatsappUpdatesConsent ? now : prev.consentUpdatedAtMs,
-              updatedAtMs: now,
-            })
-            .where(eq(customers.id, prev.id));
-        } else if (order.whatsappUpdatesConsent) {
-          const prev = existingCustomerRows[0];
-          await db
-            .update(customers)
-            .set({
-              transactionalConsent: true,
-              consentUpdatedAtMs: prev.consentUpdatedAtMs ?? now,
-              updatedAtMs: now,
-            })
-            .where(eq(customers.id, prev.id));
-        }
-
-        if (order.whatsappUpdatesConsent) {
-          await db
-            .insert(customerConsents)
-            .values({
-              id: `cns-${order.id}-tx`,
-              restaurantId: order.restaurantId,
-              customerId,
-              consentType: 'transactional',
-              status: 'granted',
-              consentVersion: 'v1',
-              consentSource: order.source === 'qr' ? 'qr_checkout' : order.source,
-              consentTextSnapshot: 'Receive live order updates on WhatsApp',
-              phoneE164: mobileE164,
-              createdAtMs: now,
-            })
-            .onConflictDoNothing();
-        }
-
-        await db
-          .insert(customerOrderHistory)
-          .values({
-            id: `coh-${order.id}`,
-            restaurantId: order.restaurantId,
-            customerId,
-            orderId: order.id,
-            orderNumber: order.orderNumber,
-            branchId: order.branchId ?? null,
-            orderStatus: order.status,
-            paymentStatus: order.paymentStatus,
-            subtotal: order.subtotal,
-            discountAmount: order.discountAmount ?? 0,
-            taxAmount: order.taxAmount,
-            totalAmount: order.totalAmount,
-            itemsJson: order.items,
-            attributionType: 'organic',
-            orderedAtMs: order.createdAtMs,
-            updatedAtMs: now,
-          })
-          .onConflictDoUpdate({
-            target: [customerOrderHistory.restaurantId, customerOrderHistory.orderId],
-            set: {
-              orderStatus: order.status,
-              paymentStatus: order.paymentStatus,
-              updatedAtMs: now,
-            },
-          });
-      }
-    }
     return true;
   } catch (err) {
     console.error('[postgres] syncOrderToPostgres failed:', err);

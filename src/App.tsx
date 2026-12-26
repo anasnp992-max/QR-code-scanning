@@ -136,7 +136,7 @@ const NAV_ITEMS: { key: NavKey; label: string; icon: typeof LayoutDashboard; rol
   { key: 'settlement', label: 'Split & Settle', icon: Wallet, roles: ['owner', 'manager', 'cashier', 'admin'] },
   { key: 'inventory', label: 'Inventory & Supply', icon: Package, roles: ['owner', 'manager', 'kitchen', 'admin'] },
   { key: 'ai_studio', label: 'AI Hub', icon: Sparkles, roles: ['owner', 'manager', 'admin'] },
-  { key: 'crm', label: 'CRM & Automation', icon: Heart, roles: ['owner', 'manager', 'admin'] },
+  { key: 'crm', label: 'CRM & WhatsApp', icon: Heart, roles: ['owner', 'manager', 'admin'] },
   { key: 'analytics_ops', label: 'Analytics & Ops', icon: TrendingUp, roles: ['owner', 'manager', 'admin'] },
   { key: 'permissions', label: 'Permissions & RBAC', icon: ShieldCheck, roles: ['owner', 'manager', 'admin'] },
   { key: 'customer', label: 'Customer QR View', icon: Smartphone, roles: ['owner', 'manager', 'cashier', 'waiter', 'kitchen', 'customer', 'admin'] },
@@ -640,9 +640,20 @@ export default function App() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(order),
     })
-      .then((res) => {
-        if (!res.ok) enqueuePendingOrder(order);
-        else dequeuePendingOrder(order.id);
+      .then(async (res) => {
+        if (!res.ok) {
+          enqueuePendingOrder(order);
+          return;
+        }
+        dequeuePendingOrder(order.id);
+        const body = (await res.json().catch(() => null)) as { consentToken?: string } | null;
+        if (body?.consentToken) {
+          window.dispatchEvent(
+            new CustomEvent('dineflow:consent-token', {
+              detail: { orderId: order.id, token: body.consentToken },
+            }),
+          );
+        }
       })
       .catch(() => {
         enqueuePendingOrder(order);
@@ -1761,8 +1772,14 @@ export default function App() {
     cart: CartItem[];
     customerName: string;
     customerPhone?: string;
+    customerCountryCode?: string;
+    customerWhatsapp?: string;
+    customerEmail?: string;
     whatsappUpdatesConsent?: boolean;
     whatsappConsentAt?: string;
+    whatsappMarketingConsent?: boolean;
+    whatsappMarketingConsentAt?: string;
+    whatsappConsentVersion?: string;
     cookingNotes: string;
     priority?: OrderRecord['priority'];
     scheduledFor?: string;
@@ -1770,6 +1787,8 @@ export default function App() {
     groupParticipants?: string[];
     couponCode?: string;
     discountAmount?: number;
+    loyaltyPointsRedeemed?: number;
+    loyaltyDiscountAmount?: number;
   }): OrderRecord => {
     const rawSubtotal = params.cart.reduce((s, c) => s + c.unitPrice * c.quantity, 0);
     const discountAmount = Math.max(0, Math.min(rawSubtotal, params.discountAmount || 0));
@@ -1782,6 +1801,8 @@ export default function App() {
     const nowIso = new Date().toISOString();
     const customerUid = 'guest-qr';
     const cleanedPhone = params.customerPhone?.trim();
+    const cleanedWhatsapp = params.customerWhatsapp?.trim();
+    const cleanedEmail = params.customerEmail?.trim();
     const newOrder: OrderRecord = {
       id: orderId,
       restaurantId: activeRestaurant.restaurantId,
@@ -1792,8 +1813,14 @@ export default function App() {
       customerId: customerUid,
       customerName: params.customerName,
       customerPhone: cleanedPhone || undefined,
+      customerCountryCode: params.customerCountryCode || undefined,
+      customerWhatsapp: cleanedWhatsapp || cleanedPhone || undefined,
+      customerEmail: cleanedEmail || undefined,
       whatsappUpdatesConsent: params.whatsappUpdatesConsent ? true : false,
       whatsappConsentAt: params.whatsappUpdatesConsent ? params.whatsappConsentAt || nowIso : undefined,
+      whatsappMarketingConsent: params.whatsappMarketingConsent ? true : false,
+      whatsappMarketingConsentAt: params.whatsappMarketingConsent ? params.whatsappMarketingConsentAt || nowIso : undefined,
+      whatsappConsentVersion: params.whatsappConsentVersion || 'v1.0',
       status: isWaiterMediated ? 'waiting_for_waiter' : 'new',
       paymentStatus: 'unpaid',
       items: params.cart.map((c) => ({
@@ -1810,6 +1837,8 @@ export default function App() {
       taxAmount: tax.taxAmount,
       discountAmount,
       couponCode: params.couponCode,
+      loyaltyPointsRedeemed: params.loyaltyPointsRedeemed,
+      loyaltyDiscountAmount: params.loyaltyDiscountAmount,
       totalAmount: tax.totalAmount,
       paidAmount: 0,
       cookingNotes: params.cookingNotes || undefined,
@@ -2781,6 +2810,8 @@ export default function App() {
               <CrmView
                 restaurant={activeRestaurant}
                 advanced={advanced}
+                rbacToken={rbacToken}
+                rbacSession={rbacSession}
                 onToggleAutomation={(ruleId) => {
                   setAdvanced((prev) => ({
                     ...prev,
