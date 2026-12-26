@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import type { User as FirebaseUser } from 'firebase/auth';
 import {
   ArrowLeft,
   ArrowRight,
@@ -48,6 +49,11 @@ import {
   getEffectiveBranchFulfillment,
   getEnabledPaymentMethodsForType,
 } from '../lib/fulfillment.ts';
+import {
+  deleteUserAddressFromFirestore,
+  loadUserAddressesFromFirestore,
+  saveUserAddressToFirestore,
+} from '../lib/firebaseSync.ts';
 import { IMG_HERO } from '../lib/demoData.ts';
 import { SmartImage } from './SmartImage.tsx';
 import { CustomerAiPanel } from './CustomerAiPanel.tsx';
@@ -113,6 +119,8 @@ interface CustomerMenuViewProps {
     estimatedPrepMinutes?: number;
   }) => OrderRecord;
   onRaiseServiceRequest: (type: ServiceRequestRecord['type'], note: string) => void;
+  firebaseUser?: FirebaseUser | null;
+  onFirebaseSignIn?: () => Promise<void>;
 }
 
 const COUNTRY_CODES = [
@@ -174,6 +182,8 @@ export function CustomerMenuView({
   onSwitchTable,
   onSubmitCustomerOrder,
   onRaiseServiceRequest,
+  firebaseUser,
+  onFirebaseSignIn,
 }: CustomerMenuViewProps) {
   const effectiveSettings = fulfillmentSettings || DEFAULT_FULFILLMENT_SETTINGS;
   const [orderType, setOrderType] = useState<OrderType>('dine_in');
@@ -511,6 +521,23 @@ export function CustomerMenuView({
   const payableTotal = Math.round((tax.totalAmount + effectiveDeliveryFee) * 100) / 100;
   const totalCount = cart.reduce((s, c) => s + c.quantity, 0);
 
+  useEffect(() => {
+    if (!firebaseUser) return;
+    let active = true;
+    loadUserAddressesFromFirestore(firebaseUser.uid)
+      .then((remote) => {
+        if (!active || remote.length === 0) return;
+        setSavedAddresses((prev) => {
+          const seen = new Set(remote.map((a) => a.id));
+          return [...remote, ...prev.filter((a) => !seen.has(a.id))].slice(0, 10);
+        });
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [firebaseUser?.uid]);
+
   const handleSaveAddress = (addr: SavedAddress) => {
     setSavedAddresses((prev) => {
       const next = [addr, ...prev].slice(0, 6);
@@ -519,6 +546,9 @@ export function CustomerMenuView({
       } catch {}
       return next;
     });
+    if (firebaseUser) {
+      void saveUserAddressToFirestore(firebaseUser.uid, addr).catch(() => {});
+    }
     setToast(`Saved "${addr.label}" address.`);
   };
 
@@ -530,6 +560,9 @@ export function CustomerMenuView({
       } catch {}
       return next;
     });
+    if (firebaseUser) {
+      void deleteUserAddressFromFirestore(firebaseUser.uid, id).catch(() => {});
+    }
   };
 
   useEffect(() => {
@@ -2032,6 +2065,27 @@ export function CustomerMenuView({
                   selected={paymentMethod}
                   onSelect={setPaymentMethod}
                 />
+
+                {onFirebaseSignIn && (
+                  <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-xs">
+                    {firebaseUser ? (
+                      <span className="text-slate-700 truncate">
+                        Signed in as <span className="font-semibold text-slate-900">{firebaseUser.email}</span>
+                      </span>
+                    ) : (
+                      <>
+                        <span className="text-slate-600">Sign in with Google to save addresses &amp; track orders</span>
+                        <button
+                          type="button"
+                          onClick={() => void onFirebaseSignIn().catch(() => {})}
+                          className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 font-semibold text-slate-800 hover:bg-slate-100 shrink-0"
+                        >
+                          Google Sign-In
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
 
                 {/* Customer Name & Mobile Number */}
                 <div className="space-y-3">

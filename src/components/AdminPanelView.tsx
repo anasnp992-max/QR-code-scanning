@@ -6,6 +6,7 @@ import {
   Bike,
   Building2,
   Check,
+  CloudUpload,
   Edit3,
   KeyRound,
   LayoutGrid,
@@ -69,6 +70,8 @@ interface AdminPanelViewProps {
   onBackupRestored?: () => void;
   fulfillmentSettings?: FulfillmentSettings;
   onSaveFulfillmentSettings?: (next: FulfillmentSettings) => Promise<void>;
+  onSyncCatalogToFirestore?: () => Promise<void>;
+  firebaseCatalogBusy?: boolean;
   onNavigate: (target: 'orders' | 'inventory' | 'permissions' | 'tables' | 'menu') => void;
 }
 
@@ -105,6 +108,8 @@ export function AdminPanelView({
   onBackupRestored,
   fulfillmentSettings,
   onSaveFulfillmentSettings,
+  onSyncCatalogToFirestore,
+  firebaseCatalogBusy = false,
   onNavigate,
 }: AdminPanelViewProps) {
   const canViewOverview =
@@ -303,6 +308,17 @@ export function AdminPanelView({
               className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium border border-slate-200 bg-white text-slate-800 rounded-lg hover:bg-slate-50 whitespace-nowrap"
             >
               <ShieldCheck className="w-3.5 h-3.5" /> Users &amp; Passwords
+            </button>
+          )}
+          {canViewOverview && onSyncCatalogToFirestore && (
+            <button
+              type="button"
+              disabled={firebaseCatalogBusy}
+              onClick={() => void onSyncCatalogToFirestore()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium border border-violet-200 bg-violet-50 text-violet-800 rounded-lg hover:bg-violet-100 disabled:opacity-60 whitespace-nowrap"
+            >
+              <CloudUpload className="w-3.5 h-3.5" />
+              {firebaseCatalogBusy ? 'Syncing...' : 'Sync Catalog to Cloud'}
             </button>
           )}
           {canViewOverview && (

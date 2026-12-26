@@ -1,17 +1,24 @@
 import { useState, type FormEvent } from 'react';
 import { Eye, EyeOff, KeyRound, Lock, ShieldCheck, User, UtensilsCrossed, X } from 'lucide-react';
+import type { User as FirebaseUser } from 'firebase/auth';
 import type { EffectiveRbacSession, RbacAuthStatus } from '../lib/rbacCatalog.ts';
 
 interface StaffAuthViewProps {
   authStatus: RbacAuthStatus | null;
   onAuthenticated: (token: string, session: EffectiveRbacSession) => void;
   onOpenCustomerMenu?: () => void;
+  firebaseUser?: FirebaseUser | null;
+  onFirebaseSignIn?: () => Promise<void>;
+  onFirebaseSignOut?: () => Promise<void>;
 }
 
 export function StaffAuthView({
   authStatus,
   onAuthenticated,
   onOpenCustomerMenu,
+  firebaseUser,
+  onFirebaseSignIn,
+  onFirebaseSignOut,
 }: StaffAuthViewProps) {
   const needsBootstrap = authStatus !== null && !authStatus.initialized && !authStatus.hasEnvAdminPassword;
   const [mode, setMode] = useState<'login' | 'bootstrap'>(needsBootstrap ? 'bootstrap' : 'login');
@@ -209,6 +216,40 @@ export function StaffAuthView({
                   ? 'Already have credentials? Sign in'
                   : 'First time? Set Admin password'}
               </button>
+            </div>
+          )}
+
+          {onFirebaseSignIn && (
+            <div className="pt-3 border-t border-slate-100 space-y-2">
+              {firebaseUser ? (
+                <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-xs">
+                  <span className="text-emerald-900 truncate">
+                    Google: <span className="font-semibold">{firebaseUser.email}</span>
+                  </span>
+                  {onFirebaseSignOut && (
+                    <button
+                      type="button"
+                      onClick={() => void onFirebaseSignOut()}
+                      className="text-emerald-700 font-semibold hover:underline shrink-0"
+                    >
+                      Disconnect
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setError('');
+                    void onFirebaseSignIn().catch((err) => {
+                      setError(err instanceof Error ? err.message : 'Google sign-in failed.');
+                    });
+                  }}
+                  className="w-full py-2.5 px-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold flex items-center justify-center gap-2 transition-colors"
+                >
+                  Connect Google Account (Firebase)
+                </button>
+              )}
             </div>
           )}
 

@@ -74,6 +74,7 @@ import {
   isOrderVisibleToKitchen,
 } from './lib/restaurantIntelligence.ts';
 import type { CsvImportPreview } from './lib/menuCsv.ts';
+import type { User } from 'firebase/auth';
 import {
   deleteLocalDoc,
   loadLocalPublicMenu,
@@ -82,6 +83,19 @@ import {
   saveLocalDoc,
   submitServiceRequestToLocalDb,
 } from './lib/localDbClient.ts';
+import {
+  signInWithGoogleFirebase,
+  signOutFirebase,
+  subscribeFirebaseAuth,
+} from './lib/firebase.ts';
+import {
+  isFirebaseAdminUser,
+  subscribeOrdersFromFirestore,
+  syncCatalogSnapshotToFirestore,
+  syncFirebaseUserProfile,
+  syncOrderToFirestore,
+  syncServiceRequestToFirestore,
+} from './lib/firebaseSync.ts';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { DashboardView } from './components/DashboardView.tsx';
 import { OrdersView } from './components/OrdersView.tsx';
@@ -181,6 +195,57 @@ export default function App() {
   rbacTokenRef.current = rbacToken;
   const localDbHydratedRef = useRef(false);
 
+  // Firebase Auth & Firestore Cloud Sync State
+  const [firebaseAuthReady, setFirebaseAuthReady] = useState(false);
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [firebaseCatalogBusy, setFirebaseCatalogBusy] = useState(false);
+  const [firebaseFatalError, setFirebaseFatalError] = useState<Error | null>(null);
+  const firebaseUserRef = useRef<User | null>(null);
+  firebaseUserRef.current = firebaseUser;
+
+  useEffect(() => {
+    const unsubscribe = subscribeFirebaseAuth(({ authReady, user }) => {
+      setFirebaseAuthReady(authReady);
+      setFirebaseUser(user);
+    });
+    return unsubscribe;
+  }, []);
+
+  useEffect(() => {
+    if (!firebaseAuthReady || !firebaseUser) return;
+    let active = true;
+    void syncFirebaseUserProfile(firebaseUser).catch((err) => {
+      if (active) {
+        setFirebaseFatalError(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+    const unsubscribeOrders = subscribeOrdersFromFirestore(firebaseUser, (cloudOrders) => {
+      if (!active || cloudOrders.length === 0) return;
+      setOrders((prev) => {
+        const cloudById = new Map(cloudOrders.map((o) => [o.id, o]));
+        let changed = false;
+        const next = prev.map((existing) => {
+          const match = cloudById.get(existing.id);
+          if (!match) return existing;
+          if (match.status !== existing.status) {
+            changed = true;
+            return { ...existing, status: match.status as OrderStatus };
+          }
+          return existing;
+        });
+        return changed ? next : prev;
+      });
+    });
+    return () => {
+      active = false;
+      unsubscribeOrders();
+    };
+  }, [firebaseAuthReady, firebaseUser?.uid]);
+
+  if (firebaseFatalError) {
+    throw firebaseFatalError;
+  }
+
   useEffect(() => {
     saveAdvancedState(advanced);
     const activeToken = rbacTokenRef.current;
@@ -279,6 +344,46 @@ export default function App() {
       return { ok: true };
     } catch {
       return { ok: false, error: 'Network error while verifying pickup PIN.' };
+    }
+  };
+
+  const handleFirebaseSignIn = async () => {
+    const user = await signInWithGoogleFirebase();
+    setFirebaseUser(user);
+    setSyncMessage(`Google connected: ${user.email || user.displayName || 'Firebase User'}.`);
+  };
+
+  const handleFirebaseSignOut = async () => {
+    await signOutFirebase();
+    setFirebaseUser(null);
+    setSyncMessage('Disconnected Google Firebase session.');
+  };
+
+  const handlePublishCatalogToFirestore = async () => {
+    setFirebaseCatalogBusy(true);
+    try {
+      let activeUser = firebaseUserRef.current;
+      if (!activeUser) {
+        activeUser = await signInWithGoogleFirebase();
+        setFirebaseUser(activeUser);
+      }
+      if (!isFirebaseAdminUser(activeUser)) {
+        setSyncMessage('Sign in with the admin Google account (fyntrictech@gmail.com) to publish the catalog to Firestore.');
+        return;
+      }
+      const result = await syncCatalogSnapshotToFirestore(activeUser, {
+        restaurant: activeRestaurant,
+        branches,
+        categories,
+        products,
+        tables,
+        fulfillmentSettings,
+      });
+      setSyncMessage(`Synced ${result.syncedCount} restaurant catalog documents to Cloud Firestore.`);
+    } catch (err) {
+      setFirebaseFatalError(err instanceof Error ? err : new Error(String(err)));
+    } finally {
+      setFirebaseCatalogBusy(false);
     }
   };
   const filteredTables = useMemo(() => {
@@ -713,6 +818,11 @@ export default function App() {
 
   const relayNewOrder = (order: OrderRecord) => {
     broadcastRef.current?.postMessage({ type: 'order:created', order });
+    if (firebaseUserRef.current) {
+      void syncOrderToFirestore(order, firebaseUserRef.current).catch((err) => {
+        setFirebaseFatalError(err instanceof Error ? err : new Error(String(err)));
+      });
+    }
     fetch('/api/orders/live', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -747,6 +857,11 @@ export default function App() {
     patch: Omit<Partial<OrderRecord>, 'prepPausedAtMs'> & { prepPausedAtMs?: number | null },
   ) => {
     broadcastRef.current?.postMessage({ type: 'order:updated', order: updated });
+    if (firebaseUserRef.current) {
+      void syncOrderToFirestore(updated, firebaseUserRef.current).catch((err) => {
+        setFirebaseFatalError(err instanceof Error ? err : new Error(String(err)));
+      });
+    }
     fetch(`/api/orders/live/${encodeURIComponent(updated.id)}`, {
       method: 'PATCH',
       headers: {
@@ -2415,6 +2530,8 @@ export default function App() {
               orders={orders}
               onSwitchTable={setCustomerTableId}
               onSubmitCustomerOrder={handleSubmitCustomerOrder}
+              firebaseUser={firebaseUser}
+              onFirebaseSignIn={handleFirebaseSignIn}
               onRaiseServiceRequest={(type, note) => {
                 const reqId = `req-${Date.now()}`;
                 const reqRecord: ServiceRequestRecord = {
@@ -2430,6 +2547,11 @@ export default function App() {
                 };
                 setServiceRequests((prev) => [reqRecord, ...prev]);
                 void submitServiceRequestToLocalDb(reqRecord);
+                if (firebaseUserRef.current) {
+                  void syncServiceRequestToFirestore(reqRecord, firebaseUserRef.current).catch((err) => {
+                    setFirebaseFatalError(err instanceof Error ? err : new Error(String(err)));
+                  });
+                }
                 emitNotification({
                   eventType: type === 'bill' ? 'BILL_REQUESTED' : 'WAITER_CALLED',
                   targetRole: 'waiter',
@@ -2465,6 +2587,9 @@ export default function App() {
         <StaffAuthView
           authStatus={rbacAuthStatus}
           onAuthenticated={handleRbacAuthenticated}
+          firebaseUser={firebaseUser}
+          onFirebaseSignIn={handleFirebaseSignIn}
+          onFirebaseSignOut={handleFirebaseSignOut}
           onOpenCustomerMenu={() => {
             setRole('customer');
             setActiveNav('customer');
@@ -3133,6 +3258,8 @@ export default function App() {
                 canViewRbac={canViewRbac}
                 fulfillmentSettings={fulfillmentSettings}
                 onSaveFulfillmentSettings={handleSaveFulfillmentSettings}
+                onSyncCatalogToFirestore={handlePublishCatalogToFirestore}
+                firebaseCatalogBusy={firebaseCatalogBusy}
                 onRefreshSession={refreshRbacSession}
                 onSelectBranch={(brId) => {
                   setActiveBranchId(brId);
@@ -3217,6 +3344,8 @@ export default function App() {
                 orders={orders}
                 onSwitchTable={setCustomerTableId}
                 onSubmitCustomerOrder={handleSubmitCustomerOrder}
+                firebaseUser={firebaseUser}
+                onFirebaseSignIn={handleFirebaseSignIn}
                 onRaiseServiceRequest={(type, note) => {
                   const reqRecord: ServiceRequestRecord = {
                     id: `req-${Date.now()}`,
@@ -3231,6 +3360,11 @@ export default function App() {
                   };
                   setServiceRequests((prev) => [reqRecord, ...prev]);
                   void submitServiceRequestToLocalDb(reqRecord);
+                  if (firebaseUserRef.current) {
+                    void syncServiceRequestToFirestore(reqRecord, firebaseUserRef.current).catch((err) => {
+                      setFirebaseFatalError(err instanceof Error ? err : new Error(String(err)));
+                    });
+                  }
                 }}
               />
             )}
