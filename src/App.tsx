@@ -27,6 +27,7 @@ import type {
   AuditLogRecord,
   CartItem,
   DeliveryStatus,
+  FulfillmentSettings,
   KitchenStation,
   MenuCategory,
   MenuProduct,
@@ -34,6 +35,7 @@ import type {
   OrderRecord,
   OrderStatus,
   OrderType,
+  PaymentMethodKey,
   PriorityChangeEntry,
   PurchaseOrder,
   Restaurant,
@@ -46,6 +48,11 @@ import type {
   WasteLog,
   Branch,
 } from './types.ts';
+import {
+  DEFAULT_FULFILLMENT_SETTINGS,
+  buildPickupQrPayload,
+  generatePickupPin,
+} from './lib/fulfillment.ts';
 import {
   INITIAL_AUDIT_LOGS,
   INITIAL_BRANCHES,
@@ -92,6 +99,8 @@ import { AnalyticsOpsView } from './components/AnalyticsOpsView.tsx';
 import { PermissionCenterView } from './components/PermissionCenterView.tsx';
 import { AccessDeniedView } from './components/AccessDeniedView.tsx';
 import { ChangePasswordModal, StaffAuthView } from './components/StaffAuthView.tsx';
+import { PWAInstallButton } from './components/PWAInstallButton.tsx';
+import { OfflineIndicator } from './components/OfflineIndicator.tsx';
 import {
   NAV_PERMISSION_MAP,
   hasEffectivePermission,
@@ -183,6 +192,7 @@ export default function App() {
   }, [advanced]);
 
   const [customerTableId, setCustomerTableId] = useState<string>(INITIAL_TABLES[0].id);
+  const [fulfillmentSettings, setFulfillmentSettings] = useState<FulfillmentSettings>(DEFAULT_FULFILLMENT_SETTINGS);
   const [kotOrder, setKotOrder] = useState<OrderRecord | null>(null);
   const [qrBanner, setQrBanner] = useState('');
   const broadcastRef = useRef<BroadcastChannel | null>(null);
@@ -203,6 +213,74 @@ export default function App() {
       branches[0],
     [branches, activeCustomerTable.branchId],
   );
+
+  useEffect(() => {
+    const rId = activeRestaurant.restaurantId;
+    if (!rId) return;
+    let active = true;
+    fetch(`/api/fulfillment/settings?restaurantId=${encodeURIComponent(rId)}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { settings?: FulfillmentSettings } | null) => {
+        if (active && data?.settings) {
+          setFulfillmentSettings(data.settings);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [activeRestaurant.restaurantId]);
+
+  const handleSaveFulfillmentSettings = async (next: FulfillmentSettings) => {
+    const token = rbacTokenRef.current;
+    const res = await fetch('/api/fulfillment/settings', {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({
+        restaurantId: activeRestaurant.restaurantId,
+        ...next,
+      }),
+    });
+    const data = (await res.json().catch(() => null)) as { settings?: FulfillmentSettings; error?: string } | null;
+    if (!res.ok) {
+      throw new Error(data?.error || 'Unable to save fulfillment settings.');
+    }
+    if (data?.settings) {
+      setFulfillmentSettings(data.settings);
+    } else {
+      setFulfillmentSettings(next);
+    }
+  };
+
+  const handleVerifyPickupPin = async (orderId: string, pin: string): Promise<{ ok: boolean; error?: string }> => {
+    const token = rbacTokenRef.current;
+    try {
+      const res = await fetch(`/api/orders/live/${encodeURIComponent(orderId)}/verify-pickup`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          restaurantId: activeRestaurant.restaurantId,
+          pin,
+          markCompleted: true,
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as { order?: OrderRecord; error?: string } | null;
+      if (!res.ok || !data?.order) {
+        return { ok: false, error: data?.error || 'Invalid pickup PIN.' };
+      }
+      setOrders((prev) => prev.map((o) => (o.id === orderId ? data.order! : o)));
+      setSyncMessage(`Takeaway pickup verified for ${data.order.orderNumber}.`);
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Network error while verifying pickup PIN.' };
+    }
+  };
   const filteredTables = useMemo(() => {
     if (activeBranchId === 'all') return tables;
     return tables.filter((t) => (t.branchId || 'br-bandra') === activeBranchId);
@@ -646,7 +724,10 @@ export default function App() {
           return;
         }
         dequeuePendingOrder(order.id);
-        const body = (await res.json().catch(() => null)) as { consentToken?: string } | null;
+        const body = (await res.json().catch(() => null)) as { order?: OrderRecord; consentToken?: string } | null;
+        if (body?.order) {
+          setOrders((prev) => prev.map((o) => (o.id === body.order!.id ? body.order! : o)));
+        }
         if (body?.consentToken) {
           window.dispatchEvent(
             new CustomEvent('dineflow:consent-token', {
@@ -1789,27 +1870,62 @@ export default function App() {
     discountAmount?: number;
     loyaltyPointsRedeemed?: number;
     loyaltyDiscountAmount?: number;
+    orderType?: OrderType;
+    branchId?: string;
+    deliveryAddress?: string;
+    deliveryLandmark?: string;
+    deliveryLat?: number;
+    deliveryLng?: number;
+    deliveryDistanceKm?: number;
+    deliveryInstructions?: string;
+    deliveryCharge?: number;
+    deliveryFeeWaived?: boolean;
+    pickupType?: 'asap' | 'scheduled';
+    pickupSlot?: string;
+    pickupInstructions?: string;
+    paymentGatewaySelected?: PaymentMethodKey;
+    paymentStatus?: OrderRecord['paymentStatus'];
+    estimatedPrepMinutes?: number;
   }): OrderRecord => {
     const rawSubtotal = params.cart.reduce((s, c) => s + c.unitPrice * c.quantity, 0);
     const discountAmount = Math.max(0, Math.min(rawSubtotal, params.discountAmount || 0));
-    const taxableSubtotal = Math.max(0, rawSubtotal - discountAmount);
+    const loyaltyDiscount = Math.max(0, Math.min(rawSubtotal - discountAmount, params.loyaltyDiscountAmount || 0));
+    const taxableSubtotal = Math.max(0, rawSubtotal - discountAmount - loyaltyDiscount);
     const tax = calculateLocalTax(taxableSubtotal, activeRestaurant.taxRate, activeRestaurant.currency);
+    const orderType: OrderType = params.orderType || 'dine_in';
+    const isDelivery = orderType === 'delivery';
+    const isTakeaway = orderType === 'takeaway';
+    const deliveryCharge = isDelivery ? Math.max(0, params.deliveryCharge || 0) : 0;
+    const grandTotal = Math.round((tax.totalAmount + deliveryCharge) * 100) / 100;
     const orderNum = `ORD-${Math.floor(1050 + Math.random() * 8900)}`;
     const orderId = `ord-${Date.now()}`;
-    const orderSource = params.sourceOverride || 'qr';
-    const isWaiterMediated = orderSource === 'qr' || orderSource === 'kiosk';
+    const orderSource = params.sourceOverride || (orderType === 'dine_in' ? 'qr' : 'pos');
+    const isWaiterMediated = orderType === 'dine_in' && (orderSource === 'qr' || orderSource === 'kiosk');
+    const isOnlinePaid =
+      (isDelivery || isTakeaway) &&
+      params.paymentStatus === 'paid' &&
+      params.paymentGatewaySelected !== 'cod' &&
+      params.paymentGatewaySelected !== 'cop';
+    const localPickupPin = isTakeaway ? generatePickupPin() : undefined;
+    const localPickupQr = localPickupPin ? buildPickupQrPayload(orderId, orderNum, localPickupPin) : undefined;
     const nowIso = new Date().toISOString();
     const customerUid = 'guest-qr';
     const cleanedPhone = params.customerPhone?.trim();
     const cleanedWhatsapp = params.customerWhatsapp?.trim();
     const cleanedEmail = params.customerEmail?.trim();
+    const initialStatus: OrderStatus = isWaiterMediated
+      ? 'waiting_for_waiter'
+      : isOnlinePaid
+        ? 'accepted'
+        : 'new';
     const newOrder: OrderRecord = {
       id: orderId,
       restaurantId: activeRestaurant.restaurantId,
-      branchId: activeCustomerTable.branchId || activeCustomerBranch?.id || 'br-bandra',
+      branchId: params.branchId || activeCustomerTable.branchId || activeCustomerBranch?.id || 'br-bandra',
       orderNumber: orderNum,
-      tableId: activeCustomerTable.id,
-      tableNumber: activeCustomerTable.tableNumber,
+      orderType,
+      tableId: orderType === 'dine_in' ? activeCustomerTable.id : orderType,
+      tableNumber: orderType === 'dine_in' ? activeCustomerTable.tableNumber : isDelivery ? 'DLV' : 'TW',
       customerId: customerUid,
       customerName: params.customerName,
       customerPhone: cleanedPhone || undefined,
@@ -1821,8 +1937,9 @@ export default function App() {
       whatsappMarketingConsent: params.whatsappMarketingConsent ? true : false,
       whatsappMarketingConsentAt: params.whatsappMarketingConsent ? params.whatsappMarketingConsentAt || nowIso : undefined,
       whatsappConsentVersion: params.whatsappConsentVersion || 'v1.0',
-      status: isWaiterMediated ? 'waiting_for_waiter' : 'new',
-      paymentStatus: 'unpaid',
+      status: initialStatus,
+      paymentStatus: params.paymentStatus || 'unpaid',
+      paymentGatewaySelected: params.paymentGatewaySelected,
       items: params.cart.map((c) => ({
         productId: c.product.id,
         name: c.product.name,
@@ -1839,22 +1956,42 @@ export default function App() {
       couponCode: params.couponCode,
       loyaltyPointsRedeemed: params.loyaltyPointsRedeemed,
       loyaltyDiscountAmount: params.loyaltyDiscountAmount,
-      totalAmount: tax.totalAmount,
-      paidAmount: 0,
+      deliveryAddress: isDelivery ? params.deliveryAddress : undefined,
+      deliveryLandmark: isDelivery ? params.deliveryLandmark : undefined,
+      deliveryLat: isDelivery ? params.deliveryLat : undefined,
+      deliveryLng: isDelivery ? params.deliveryLng : undefined,
+      deliveryDistanceKm: isDelivery ? params.deliveryDistanceKm : undefined,
+      deliveryInstructions: isDelivery ? params.deliveryInstructions : undefined,
+      deliveryCharge,
+      deliveryFeeWaived: isDelivery ? params.deliveryFeeWaived : undefined,
+      deliveryStatus: isDelivery ? 'pending_preparation' : undefined,
+      takeawayStatus: isTakeaway ? (isOnlinePaid ? 'accepted' : 'new') : undefined,
+      pickupType: isTakeaway ? params.pickupType : undefined,
+      pickupSlot: isTakeaway ? params.pickupSlot : undefined,
+      pickupInstructions: isTakeaway ? params.pickupInstructions : undefined,
+      pickupPin: localPickupPin,
+      pickupQrPayload: localPickupQr,
+      estimatedPrepMinutes: params.estimatedPrepMinutes,
+      totalAmount: grandTotal,
+      paidAmount: isOnlinePaid ? grandTotal : 0,
       cookingNotes: params.cookingNotes || undefined,
       source: orderSource,
       priority: params.priority,
       scheduledFor: params.scheduledFor || undefined,
       groupParticipants: params.groupParticipants,
-      assignedWaiterName: activeCustomerTable.assignedWaiterName || undefined,
+      assignedWaiterName: orderType === 'dine_in' ? activeCustomerTable.assignedWaiterName || undefined : undefined,
       supplierStatus: isWaiterMediated ? 'pending' : 'received',
       supplierNotifiedAt: isWaiterMediated ? undefined : nowIso,
       waiterNotifiedAt: nowIso,
       statusHistory: [
         {
-          status: isWaiterMediated ? 'waiting_for_waiter' : 'new',
+          status: initialStatus,
           at: nowIso,
-          by: `${orderSource === 'kiosk' ? 'Self-Service Kiosk' : 'QR Menu'} · Table ${activeCustomerTable.tableNumber} (${isWaiterMediated ? 'Waiting for Waiter' : 'Kitchen notified'})`,
+          by: isDelivery
+            ? 'Online Delivery Order'
+            : isTakeaway
+              ? 'Takeaway / Pickup Order'
+              : `${orderSource === 'kiosk' ? 'Self-Service Kiosk' : 'QR Menu'} · Table ${activeCustomerTable.tableNumber} (${isWaiterMediated ? 'Waiting for Waiter' : 'Kitchen notified'})`,
           userId: customerUid,
         },
       ],
@@ -1862,13 +1999,15 @@ export default function App() {
     };
 
     setOrders((prev) => [newOrder, ...prev]);
-    setTables((prev) =>
-      prev.map((t) =>
-        t.id === activeCustomerTable.id
-          ? { ...t, status: 'occupied', activeOrderId: orderId }
-          : t,
-      ),
-    );
+    if (orderType === 'dine_in') {
+      setTables((prev) =>
+        prev.map((t) =>
+          t.id === activeCustomerTable.id
+            ? { ...t, status: 'occupied', activeOrderId: orderId }
+            : t,
+        ),
+      );
+    }
     deductIngredientsForItems(
       params.cart.map((c) => ({ productId: c.product.id, quantity: c.quantity })),
       activeRestaurant.restaurantId,
@@ -1876,10 +2015,14 @@ export default function App() {
     relayNewOrder(newOrder);
 
     pushAudit(
-      'order.created_qr',
+      isDelivery ? 'order.created_delivery' : isTakeaway ? 'order.created_takeaway' : 'order.created_qr',
       'order',
       orderId,
-      `${orderSource === 'kiosk' ? 'Kiosk' : 'QR'} order ${orderNum} from Table ${activeCustomerTable.tableNumber} sent to Waiter Dashboard (WAITING_FOR_WAITER).`,
+      isDelivery
+        ? `Delivery order ${orderNum} sent directly to POS & KDS.`
+        : isTakeaway
+          ? `Takeaway order ${orderNum} confirmed (PIN generated) and sent to POS & KDS.`
+          : `${orderSource === 'kiosk' ? 'Kiosk' : 'QR'} order ${orderNum} from Table ${activeCustomerTable.tableNumber} sent to Waiter Dashboard (WAITING_FOR_WAITER).`,
     );
     return newOrder;
   };
@@ -2240,6 +2383,7 @@ export default function App() {
               <span className="hidden sm:inline text-xs text-slate-500 whitespace-nowrap">
                 Table {activeCustomerTable.tableNumber}
               </span>
+              <PWAInstallButton compact />
               <button
                 type="button"
                 onClick={() => handleRoleChange('owner')}
@@ -2249,6 +2393,7 @@ export default function App() {
               </button>
             </div>
           </header>
+          <OfflineIndicator />
           <main className="p-4 sm:p-6">
             {qrBanner && (
               <div className="max-w-6xl mx-auto mb-4 text-xs font-medium bg-slate-900 text-white px-4 py-2.5 rounded-xl">
@@ -2260,6 +2405,9 @@ export default function App() {
               branchName={activeCustomerBranch?.name}
               branchCode={activeCustomerBranch?.branchCode}
               branchCity={activeCustomerBranch?.city}
+              branches={branches}
+              activeBranchId={activeCustomerBranch?.id}
+              fulfillmentSettings={fulfillmentSettings}
               table={activeCustomerTable}
               allTables={tables}
               categories={categories}
@@ -2454,24 +2602,25 @@ export default function App() {
         {/* Main Content Area */}
         <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
           {/* Clean Top Bar */}
-          <header className="sticky top-0 z-30 h-16 bg-white border-b border-slate-200 px-4 sm:px-6 flex items-center justify-between gap-4 no-print">
-            <div className="flex items-center gap-3 min-w-0">
+          <header className="sticky top-0 z-30 h-16 bg-white border-b border-slate-200 px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-4 no-print">
+            <div className="flex items-center gap-2 sm:gap-3 min-w-0">
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(true)}
-                className="lg:hidden p-2 rounded-lg border border-slate-200 text-slate-700"
+                className="lg:hidden p-2 rounded-lg border border-slate-200 text-slate-700 shrink-0"
                 aria-label="Open navigation"
               >
                 <MenuIcon className="w-4 h-4" />
               </button>
               <div className="text-xs sm:text-sm text-slate-500 truncate">
                 <span className="font-medium text-slate-900">{activeRestaurant.name}</span>
-                <span className="mx-2 text-slate-300">/</span>
+                <span className="mx-1.5 sm:mx-2 text-slate-300">/</span>
                 <span>{NAV_ITEMS.find((n) => n.key === activeNav)?.label}</span>
               </div>
             </div>
 
-            <div className="flex items-center gap-2.5 shrink-0">
+            <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+              <PWAInstallButton compact />
               {openRequestsCount > 0 && (
                 <button
                   type="button"
@@ -2573,6 +2722,15 @@ export default function App() {
                 onCancelOrder={handleCancelOrder}
                 onAddItemToOrder={handleAddItemToOrder}
                 onPrintKot={setKotOrder}
+                onUpdateDeliveryStatus={(orderId, nextStatus, assignedDriver) =>
+                  handleUpdateDeliveryStatus(
+                    orderId,
+                    nextStatus,
+                    rbacSession?.user.name || rbacSession?.user.email || ROLE_LABELS[role],
+                    { assignedDriver },
+                  )
+                }
+                onVerifyPickupPin={handleVerifyPickupPin}
                 canEdit={canEditOrders}
                 canDelete={canDeleteOrders}
                 canApprove={canApproveOrders}
@@ -2973,6 +3131,8 @@ export default function App() {
                 canEditMenu={canEditMenu}
                 canDeleteMenu={canDeleteMenu}
                 canViewRbac={canViewRbac}
+                fulfillmentSettings={fulfillmentSettings}
+                onSaveFulfillmentSettings={handleSaveFulfillmentSettings}
                 onRefreshSession={refreshRbacSession}
                 onSelectBranch={(brId) => {
                   setActiveBranchId(brId);
@@ -3047,6 +3207,9 @@ export default function App() {
                 branchName={activeCustomerBranch?.name}
                 branchCode={activeCustomerBranch?.branchCode}
                 branchCity={activeCustomerBranch?.city}
+                branches={branches}
+                activeBranchId={activeCustomerBranch?.id}
+                fulfillmentSettings={fulfillmentSettings}
                 table={activeCustomerTable}
                 allTables={tables}
                 categories={categories}
@@ -3136,6 +3299,7 @@ export default function App() {
             }}
           />
         )}
+        <OfflineIndicator />
       </div>
     </ErrorBoundary>
   );

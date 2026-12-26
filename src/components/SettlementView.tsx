@@ -8,6 +8,7 @@ import type {
   SettlementRecord,
 } from '../types.ts';
 import { formatMoney } from '../lib/format.ts';
+import { ORDER_TYPE_META, getEffectiveOrderType } from '../lib/fulfillment.ts';
 
 interface SettlementViewProps {
   restaurant: Restaurant;
@@ -168,12 +169,20 @@ export function SettlementView({
                 onChange={(e) => setSelectedOrderId(e.target.value)}
                 className="mt-1 w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
               >
-                {activeOrders.map((o) => (
-                  <option key={o.id} value={o.id}>
-                    {o.orderNumber} · Table {o.tableNumber} · {formatMoney(o.totalAmount, restaurant.currency)}
-                  </option>
-                ))}
+                {activeOrders.map((o) => {
+                  const ot = getEffectiveOrderType(o);
+                  return (
+                    <option key={o.id} value={o.id}>
+                      [{ORDER_TYPE_META[ot].shortLabel}] {o.orderNumber} · {ot === 'dine_in' ? `Table ${o.tableNumber}` : o.customerName} · {formatMoney(o.totalAmount, restaurant.currency)}
+                    </option>
+                  );
+                })}
               </select>
+              {order && order.deliveryCharge ? (
+                <p className="mt-1 text-[11px] font-medium text-sky-700">
+                  Includes delivery charge: {formatMoney(order.deliveryCharge, restaurant.currency)}
+                </p>
+              ) : null}
             </div>
             <div>
               <label className="text-xs font-semibold text-slate-700">Customer (Wallet &amp; Loyalty)</label>
@@ -255,51 +264,68 @@ export function SettlementView({
             </div>
           </div>
 
-          <div className="space-y-2">
+          <div className="space-y-2.5">
             {legs.map((leg, idx) => (
-              <div key={idx} className="grid grid-cols-12 gap-2 items-center">
+              <div
+                key={idx}
+                className="flex flex-col sm:grid sm:grid-cols-12 gap-2 sm:items-center rounded-xl border border-slate-200/80 sm:border-0 bg-slate-50/60 sm:bg-transparent p-2.5 sm:p-0"
+              >
                 <input
                   value={leg.payerName}
                   onChange={(e) =>
                     setLegs((prev) => prev.map((l, i) => (i === idx ? { ...l, payerName: e.target.value } : l)))
                   }
                   placeholder="Payer"
-                  className="col-span-4 px-2.5 py-2 text-xs border border-slate-200 rounded-lg"
+                  className="sm:col-span-4 px-2.5 py-2 min-h-[40px] text-xs border border-slate-200 rounded-lg bg-white"
                 />
-                <select
-                  value={leg.method}
-                  onChange={(e) =>
-                    setLegs((prev) =>
-                      prev.map((l, i) => (i === idx ? { ...l, method: e.target.value as SettlementLeg['method'] } : l)),
-                    )
-                  }
-                  className="col-span-4 px-2.5 py-2 text-xs border border-slate-200 rounded-lg bg-white"
-                >
-                  <option value="upi">UPI</option>
-                  <option value="card">Card</option>
-                  <option value="cash">Cash</option>
-                  <option value="wallet">Digital Wallet</option>
-                  <option value="loyalty">Loyalty Credit</option>
-                </select>
-                <input
-                  type="number"
-                  min={0}
-                  step="0.01"
-                  value={leg.amount}
-                  onChange={(e) =>
-                    setLegs((prev) =>
-                      prev.map((l, i) => (i === idx ? { ...l, amount: Number(e.target.value) || 0 } : l)),
-                    )
-                  }
-                  className="col-span-3 px-2.5 py-2 text-xs font-mono border border-slate-200 rounded-lg"
-                />
-                <button
-                  type="button"
-                  onClick={() => setLegs((prev) => prev.filter((_, i) => i !== idx))}
-                  className="col-span-1 flex justify-center text-slate-400 hover:text-red-600"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
+                <div className="flex items-center gap-2 sm:contents">
+                  <select
+                    value={leg.method}
+                    onChange={(e) =>
+                      setLegs((prev) =>
+                        prev.map((l, i) => (i === idx ? { ...l, method: e.target.value as SettlementLeg['method'] } : l)),
+                      )
+                    }
+                    className="flex-1 sm:col-span-4 px-2.5 py-2 min-h-[40px] text-xs border border-slate-200 rounded-lg bg-white min-w-0"
+                  >
+                    <option value="online">Online Payment</option>
+                    <option value="upi">UPI</option>
+                    <option value="card">Card</option>
+                    <option value="cash">Cash</option>
+                    <option value="cod">Cash on Delivery (COD)</option>
+                    <option value="cop">Cash on Pickup</option>
+                    <option value="wallet">Digital Wallet</option>
+                    <option value="loyalty">Loyalty Credit</option>
+                    <option value="mada">mada (GCC)</option>
+                    <option value="apple_pay">Apple Pay</option>
+                    <option value="stc_pay">STC Pay</option>
+                    <option value="tap">Tap Payments</option>
+                    <option value="hyperpay">HyperPay</option>
+                    <option value="paytabs">PayTabs</option>
+                    <option value="tabby">Tabby (BNPL)</option>
+                    <option value="tamara">Tamara (BNPL)</option>
+                  </select>
+                  <input
+                    type="number"
+                    min={0}
+                    step="0.01"
+                    value={leg.amount}
+                    onChange={(e) =>
+                      setLegs((prev) =>
+                        prev.map((l, i) => (i === idx ? { ...l, amount: Number(e.target.value) || 0 } : l)),
+                      )
+                    }
+                    className="w-24 sm:w-auto sm:col-span-3 px-2.5 py-2 min-h-[40px] text-xs font-mono border border-slate-200 rounded-lg bg-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setLegs((prev) => prev.filter((_, i) => i !== idx))}
+                    aria-label="Remove payment method"
+                    className="sm:col-span-1 flex items-center justify-center min-w-[36px] min-h-[40px] rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 sm:hover:bg-transparent shrink-0"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
             ))}
           </div>

@@ -25,6 +25,7 @@ import type {
   StaffTask,
 } from '../types.ts';
 import { formatMoney } from '../lib/format.ts';
+import { buildFulfillmentAnalyticsReport } from '../lib/fulfillment.ts';
 
 interface AnalyticsOpsViewProps {
   restaurant: Restaurant;
@@ -69,6 +70,18 @@ export function AnalyticsOpsView({
   const totalRevenue = useMemo(
     () => orders.filter((o) => o.status !== 'cancelled').reduce((s, o) => s + o.totalAmount, 0),
     [orders],
+  );
+  const fulfillmentReport = useMemo(
+    () => buildFulfillmentAnalyticsReport(orders, branches),
+    [orders, branches],
+  );
+  const orderTypeChartData = useMemo(
+    () => [
+      { type: 'Dine-In', revenue: fulfillmentReport.dineInRevenue, orders: fulfillmentReport.dineInOrders },
+      { type: 'Delivery', revenue: fulfillmentReport.deliveryRevenue, orders: fulfillmentReport.deliveryOrders },
+      { type: 'Takeaway', revenue: fulfillmentReport.takeawayRevenue, orders: fulfillmentReport.takeawayOrders },
+    ],
+    [fulfillmentReport],
   );
   const wasteLoss = advanced.wasteLogs.reduce((s, w) => s + w.estimatedLoss, 0);
   const totalExpenses = advanced.expenses
@@ -236,6 +249,125 @@ export function AnalyticsOpsView({
                 </table>
               </div>
             </div>
+          </div>
+
+          {/* Delivery, Takeaway & Dine-In Fulfillment Reports */}
+          <div className="space-y-4 pt-2">
+            <h2 className="text-base font-bold text-slate-900">Order Channel &amp; Fulfillment Analytics</h2>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+              <div className="bg-white border border-slate-200 rounded-xl p-4 min-w-0">
+                <p className="text-[11px] font-semibold text-slate-500">Dine-In Revenue</p>
+                <p className="mt-1 text-lg font-bold font-mono tabular-nums text-slate-900 break-words">
+                  {formatMoney(fulfillmentReport.dineInRevenue, restaurant.currency)}
+                </p>
+                <p className="text-[11px] text-slate-500">{fulfillmentReport.dineInOrders} orders · AOV {formatMoney(fulfillmentReport.avgOrderValueByType.dine_in, restaurant.currency)}</p>
+              </div>
+              <div className="bg-sky-50/70 border border-sky-200 rounded-xl p-4 min-w-0">
+                <p className="text-[11px] font-semibold text-sky-800">Delivery Revenue</p>
+                <p className="mt-1 text-lg font-bold font-mono tabular-nums text-sky-950 break-words">
+                  {formatMoney(fulfillmentReport.deliveryRevenue, restaurant.currency)}
+                </p>
+                <p className="text-[11px] text-sky-700">{fulfillmentReport.deliveryOrders} orders · AOV {formatMoney(fulfillmentReport.avgOrderValueByType.delivery, restaurant.currency)}</p>
+              </div>
+              <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl p-4 min-w-0">
+                <p className="text-[11px] font-semibold text-emerald-800">Takeaway Revenue</p>
+                <p className="mt-1 text-lg font-bold font-mono tabular-nums text-emerald-950 break-words">
+                  {formatMoney(fulfillmentReport.takeawayRevenue, restaurant.currency)}
+                </p>
+                <p className="text-[11px] text-emerald-700">{fulfillmentReport.takeawayOrders} orders · AOV {formatMoney(fulfillmentReport.avgOrderValueByType.takeaway, restaurant.currency)}</p>
+              </div>
+              <div className="bg-white border border-slate-200 rounded-xl p-4 min-w-0">
+                <p className="text-[11px] font-semibold text-slate-500">Delivery Charges</p>
+                <p className="mt-1 text-lg font-bold font-mono tabular-nums text-slate-900 break-words">
+                  {formatMoney(fulfillmentReport.totalDeliveryCharges, restaurant.currency)}
+                </p>
+                <p className="text-[11px] text-slate-500">Overall AOV {formatMoney(fulfillmentReport.avgOrderValue, restaurant.currency)}</p>
+              </div>
+              <div className="bg-rose-50/70 border border-rose-200 rounded-xl p-4 min-w-0 sm:col-span-2 lg:col-span-1">
+                <p className="text-[11px] font-semibold text-rose-800">Cancellations</p>
+                <p className="mt-1 text-lg font-bold font-mono tabular-nums text-rose-950">
+                  {fulfillmentReport.cancelledCount}
+                </p>
+                <p className="text-[11px] text-rose-700">
+                  {fulfillmentReport.totalOrders + fulfillmentReport.cancelledCount > 0
+                    ? ((fulfillmentReport.cancelledCount / (fulfillmentReport.totalOrders + fulfillmentReport.cancelledCount)) * 100).toFixed(1)
+                    : '0.0'}% rate · {formatMoney(fulfillmentReport.cancelledRevenue, restaurant.currency)} lost
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3 min-w-0">
+                <h3 className="text-sm font-bold text-slate-900">Revenue by Order Type</h3>
+                <div className="h-52">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={orderTypeChartData}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                      <XAxis dataKey="type" tick={{ fontSize: 12 }} />
+                      <YAxis tick={{ fontSize: 11 }} />
+                      <Tooltip formatter={(val) => formatMoney(Number(val || 0), restaurant.currency)} />
+                      <Bar dataKey="revenue" fill="#0f172a" radius={[6, 6, 0, 0]} />
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+              </div>
+
+              <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+                <h3 className="text-sm font-bold text-slate-900">Branch-wise Sales by Channel</h3>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead className="text-slate-500 border-b border-slate-200 text-left">
+                      <tr>
+                        <th className="py-2 font-medium">Branch</th>
+                        <th className="py-2 font-medium text-right">Orders</th>
+                        <th className="py-2 font-medium text-right">Dine-In</th>
+                        <th className="py-2 font-medium text-right">Delivery</th>
+                        <th className="py-2 font-medium text-right">Takeaway</th>
+                        <th className="py-2 font-medium text-right">Total</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {fulfillmentReport.branchSales.map((bs) => (
+                        <tr key={bs.branchId}>
+                          <td className="py-2 font-semibold text-slate-900">{bs.branchName}</td>
+                          <td className="py-2 text-right font-mono">{bs.totalOrders}</td>
+                          <td className="py-2 text-right font-mono">{formatMoney(bs.dineInRevenue, restaurant.currency)}</td>
+                          <td className="py-2 text-right font-mono text-sky-700">{formatMoney(bs.deliveryRevenue, restaurant.currency)}</td>
+                          <td className="py-2 text-right font-mono text-emerald-700">{formatMoney(bs.takeawayRevenue, restaurant.currency)}</td>
+                          <td className="py-2 text-right font-mono font-bold text-slate-900">{formatMoney(bs.totalRevenue, restaurant.currency)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+
+            {fulfillmentReport.cancellationsByReason.length > 0 && (
+              <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-2">
+                <h3 className="text-sm font-bold text-slate-900">Order Cancellation Report</h3>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead className="text-slate-500 border-b border-slate-200 text-left">
+                      <tr>
+                        <th className="py-1.5 font-medium">Reason</th>
+                        <th className="py-1.5 font-medium text-right">Count</th>
+                        <th className="py-1.5 font-medium text-right">Lost Revenue</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {fulfillmentReport.cancellationsByReason.map((c) => (
+                        <tr key={c.reason}>
+                          <td className="py-1.5 text-slate-700">{c.reason}</td>
+                          <td className="py-1.5 text-right font-mono text-slate-900">{c.count}</td>
+                          <td className="py-1.5 text-right font-mono text-rose-700">{formatMoney(c.revenue, restaurant.currency)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

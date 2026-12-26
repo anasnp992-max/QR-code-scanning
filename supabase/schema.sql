@@ -49,6 +49,14 @@ CREATE INDEX IF NOT EXISTS idx_pg_orders_tenant_created
 CREATE INDEX IF NOT EXISTS idx_pg_orders_tenant_status
   ON public.orders (restaurant_id, status);
 
+ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS order_type TEXT NOT NULL DEFAULT 'dine_in';
+ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS delivery_status TEXT;
+ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS takeaway_status TEXT;
+ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS delivery_charge DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS pickup_pin TEXT;
+CREATE INDEX IF NOT EXISTS idx_pg_orders_tenant_type
+  ON public.orders (restaurant_id, order_type, created_at_ms DESC);
+
 -- ---------- Customer CRM, Consents & Loyalty ----------
 
 CREATE TABLE IF NOT EXISTS public.customers (

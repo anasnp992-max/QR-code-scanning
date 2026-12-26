@@ -300,6 +300,7 @@ export async function dispatchOrderLifecycleWhatsapp(params: {
   restaurantName?: string;
   orderId: string;
   orderNumber: string;
+  orderType?: 'dine_in' | 'takeaway' | 'delivery';
   customerName: string;
   customerPhone?: string;
   customerCountryCode?: string;
@@ -308,6 +309,9 @@ export async function dispatchOrderLifecycleWhatsapp(params: {
   totalAmount: number;
   estimatedPrepMinutes?: number;
   waiterName?: string;
+  driverName?: string;
+  pickupPin?: string;
+  pickupSlot?: string;
   eventKey:
     | 'order_confirmed'
     | 'order_accepted'
@@ -315,7 +319,11 @@ export async function dispatchOrderLifecycleWhatsapp(params: {
     | 'prep_time_updated'
     | 'food_ready'
     | 'order_completed'
-    | 'payment_confirmed';
+    | 'payment_confirmed'
+    | 'delivery_out_for_delivery'
+    | 'delivery_delivered'
+    | 'takeaway_ready_for_pickup'
+    | 'takeaway_picked_up';
 }): Promise<void> {
   if (!params.whatsappUpdatesConsent) return;
   const rawPhone = params.customerWhatsapp || params.customerPhone;
@@ -330,13 +338,23 @@ export async function dispatchOrderLifecycleWhatsapp(params: {
 
   let bodyParameters: string[] = [];
   if (params.eventKey === 'order_confirmed') {
-    bodyParameters = [params.customerName, params.orderNumber, params.restaurantName || 'Restaurant', String(params.totalAmount)];
+    const typeLabel = params.orderType === 'delivery' ? 'Delivery' : params.orderType === 'takeaway' ? 'Takeaway' : 'Dine-In';
+    const extra = params.orderType === 'takeaway' && params.pickupPin ? ` (Pickup PIN: ${params.pickupPin})` : '';
+    bodyParameters = [params.customerName, `${params.orderNumber} [${typeLabel}]${extra}`, params.restaurantName || 'Restaurant', String(params.totalAmount)];
   } else if (params.eventKey === 'order_accepted' || params.eventKey === 'prep_time_updated') {
     bodyParameters = [params.customerName, params.orderNumber, String(params.estimatedPrepMinutes || 20)];
   } else if (params.eventKey === 'food_preparing') {
     bodyParameters = [params.customerName, params.orderNumber];
   } else if (params.eventKey === 'food_ready') {
     bodyParameters = [params.customerName, params.orderNumber, params.waiterName || 'Your waiter'];
+  } else if (params.eventKey === 'delivery_out_for_delivery') {
+    bodyParameters = [params.customerName, params.orderNumber, params.driverName || 'Delivery partner'];
+  } else if (params.eventKey === 'delivery_delivered') {
+    bodyParameters = [params.customerName, params.orderNumber, params.restaurantName || 'Restaurant'];
+  } else if (params.eventKey === 'takeaway_ready_for_pickup') {
+    bodyParameters = [params.customerName, params.orderNumber, params.pickupPin || 'Counter', params.pickupSlot || 'ASAP'];
+  } else if (params.eventKey === 'takeaway_picked_up') {
+    bodyParameters = [params.customerName, params.orderNumber, params.restaurantName || 'Restaurant'];
   } else if (params.eventKey === 'order_completed' || params.eventKey === 'payment_confirmed') {
     bodyParameters = [params.restaurantName || 'Restaurant', params.customerName, params.orderNumber, String(params.totalAmount), params.eventKey === 'payment_confirmed' ? 'paid' : 'earned'];
   }

@@ -156,6 +156,7 @@ export function KitchenView({
 }: KitchenViewProps) {
   const [viewMode, setViewMode] = useState<'board' | 'manager' | 'delivery'>('board');
   const [stationFilter, setStationFilter] = useState<'all' | KitchenStation>('all');
+  const [orderTypeFilter, setOrderTypeFilter] = useState<'all' | OrderType>('all');
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [prepDrafts, setPrepDrafts] = useState<Record<string, number>>({});
   const [soundEnabled, setSoundEnabled] = useState(true);
@@ -240,8 +241,13 @@ export function KitchenView({
     [orders],
   );
   const scopedOrders = useMemo(
-    () => kitchenVisibleOrders.filter(stationMatches),
-    [kitchenVisibleOrders, stationFilter, products],
+    () =>
+      kitchenVisibleOrders
+        .filter(stationMatches)
+        .filter((o) =>
+          orderTypeFilter === 'all' ? true : (o.orderType || 'dine_in') === orderTypeFilter,
+        ),
+    [kitchenVisibleOrders, stationFilter, orderTypeFilter, products],
   );
 
   const newOrders = scopedOrders
@@ -416,7 +422,11 @@ export function KitchenView({
               ? 'bg-emerald-950/25 border-emerald-500/45'
               : isOnHold
                 ? 'bg-slate-900 border-slate-600'
-                : 'bg-[#111827] border-slate-700/80'
+                : order.orderType === 'delivery'
+                  ? 'bg-sky-950/25 border-sky-500/60'
+                  : order.orderType === 'takeaway'
+                    ? 'bg-emerald-950/20 border-emerald-500/60'
+                    : 'bg-[#111827] border-slate-700/80'
         }`}
       >
         {/* Ticket Header */}
@@ -449,6 +459,39 @@ export function KitchenView({
               <p className="text-[11px] text-sky-300 mt-0.5 truncate">
                 Assigned: {order.assignedStaffName}
                 {order.assignedStation ? ` · ${KITCHEN_STATION_LABEL[order.assignedStation]}` : ''}
+              </p>
+            )}
+            {(order.orderType === 'delivery' || order.orderType === 'takeaway') && (
+              <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] font-bold">
+                <span
+                  className={`rounded px-1.5 py-0.5 border ${
+                    order.orderType === 'delivery'
+                      ? 'bg-sky-500/20 text-sky-200 border-sky-400/40'
+                      : 'bg-emerald-500/20 text-emerald-200 border-emerald-400/40'
+                  }`}
+                >
+                  {order.orderType === 'delivery' ? 'DELIVERY ORDER' : 'TAKEAWAY / PICKUP'}
+                </span>
+                {order.orderType === 'takeaway' && order.pickupSlot && (
+                  <span className="text-emerald-200 font-mono">{order.pickupSlot}</span>
+                )}
+                {order.orderType === 'takeaway' && order.pickupPin && (
+                  <span className="text-amber-200 font-mono">PIN: {order.pickupPin}</span>
+                )}
+                {order.orderType === 'delivery' && order.estimatedPrepMinutes && (
+                  <span className="text-sky-200 font-mono">ETA {order.estimatedPrepMinutes}m</span>
+                )}
+              </div>
+            )}
+            {order.orderType === 'delivery' && order.deliveryAddress && (
+              <p className="text-[11px] text-sky-200/80 mt-0.5 line-clamp-1">
+                {order.deliveryAddress}
+                {order.deliveryInstructions ? ` · ${order.deliveryInstructions}` : ''}
+              </p>
+            )}
+            {order.orderType === 'takeaway' && order.pickupInstructions && (
+              <p className="text-[11px] text-emerald-200/80 mt-0.5 line-clamp-1">
+                Pickup note: {order.pickupInstructions}
               </p>
             )}
           </div>
@@ -1072,9 +1115,9 @@ export function KitchenView({
         </div>
       </div>
 
-      {/* Mode Switcher & Station Filter */}
-      <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3 border-y border-slate-800 py-3">
-        <div className="flex items-center gap-1 p-1 bg-slate-900 rounded-lg border border-slate-800 overflow-x-auto">
+      {/* Mode Switcher, Station & Order Type Filter */}
+      <div className="flex flex-col xl:flex-row xl:items-center xl:justify-between gap-2.5 border-y border-slate-800 py-3">
+        <div className="flex items-center gap-1 p-1 bg-slate-900 rounded-lg border border-slate-800 overflow-x-auto max-w-full">
           {[
             { key: 'board', label: 'Live Board' },
             { key: 'manager', label: 'Manager Control & Stations' },
@@ -1095,28 +1138,58 @@ export function KitchenView({
           ))}
         </div>
 
-        <div className="flex items-center gap-1 overflow-x-auto">
-          <button
-            type="button"
-            onClick={() => setStationFilter('all')}
-            className={`px-2.5 py-1.5 text-xs rounded-md whitespace-nowrap shrink-0 ${
-              stationFilter === 'all' ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            All Stations
-          </button>
-          {KITCHEN_STATIONS.map((s) => (
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1 overflow-x-auto max-w-full">
             <button
-              key={s.key}
               type="button"
-              onClick={() => setStationFilter(s.key)}
-              className={`px-2.5 py-1.5 text-xs rounded-md whitespace-nowrap shrink-0 ${
-                stationFilter === s.key ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-slate-200'
+              onClick={() => setStationFilter('all')}
+              className={`px-2.5 py-1.5 min-h-[34px] text-xs rounded-md whitespace-nowrap shrink-0 ${
+                stationFilter === 'all' ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              {s.shortLabel}
+              All Stations
+            </button>
+            {KITCHEN_STATIONS.map((s) => (
+              <button
+                key={s.key}
+                type="button"
+                onClick={() => setStationFilter(s.key)}
+                className={`px-2.5 py-1.5 min-h-[34px] text-xs rounded-md whitespace-nowrap shrink-0 ${
+                  stationFilter === s.key ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {s.shortLabel}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-1 overflow-x-auto max-w-full xl:border-l xl:border-slate-800 xl:pl-2.5">
+          {(
+            [
+              { key: 'all', label: 'All Types' },
+              { key: 'dine_in', label: 'Dine-In' },
+              { key: 'delivery', label: 'Delivery' },
+              { key: 'takeaway', label: 'Takeaway' },
+            ] as const
+          ).map((t) => (
+            <button
+              key={t.key}
+              type="button"
+              onClick={() => setOrderTypeFilter(t.key)}
+              className={`px-2.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap shrink-0 ${
+                orderTypeFilter === t.key
+                  ? t.key === 'delivery'
+                    ? 'bg-sky-600 text-white'
+                    : t.key === 'takeaway'
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-slate-700 text-white'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {t.label}
             </button>
           ))}
+          </div>
         </div>
       </div>
 

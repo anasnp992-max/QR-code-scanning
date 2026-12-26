@@ -114,8 +114,11 @@ export const KITCHEN_VISIBLE_STATUSES: ReadonlySet<OrderStatus> = new Set([
 ]);
 
 export function isOrderVisibleToKitchen(
-  order: Pick<OrderRecord, 'status' | 'source' | 'forwardedToKitchenAt' | 'kitchenTicketId'>,
+  order: Pick<OrderRecord, 'status' | 'source' | 'forwardedToKitchenAt' | 'kitchenTicketId' | 'orderType'>,
 ): boolean {
+  if (order.orderType === 'delivery' || order.orderType === 'takeaway') {
+    return order.status !== 'waiting_for_waiter' && order.status !== 'accepted_by_waiter';
+  }
   if (order.status === 'waiting_for_waiter' || order.status === 'accepted_by_waiter') {
     return false;
   }

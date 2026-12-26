@@ -19,15 +19,20 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  Branch,
   CartItem,
+  FulfillmentSettings,
   GroupCartEntry,
   MenuCategory,
   MenuProduct,
   OrderRecord,
+  OrderType,
+  PaymentMethodKey,
   ProductAddon,
   ProductVariant,
   Restaurant,
   RestaurantTable,
+  SavedAddress,
   ServiceRequestRecord,
 } from '../types.ts';
 import {
@@ -36,15 +41,33 @@ import {
   formatMoney,
   ORDER_STATUS_META,
 } from '../lib/format.ts';
+import {
+  DEFAULT_FULFILLMENT_SETTINGS,
+  ORDER_TYPE_META,
+  calculateDeliveryQuote,
+  getEffectiveBranchFulfillment,
+  getEnabledPaymentMethodsForType,
+} from '../lib/fulfillment.ts';
 import { IMG_HERO } from '../lib/demoData.ts';
 import { SmartImage } from './SmartImage.tsx';
 import { CustomerAiPanel } from './CustomerAiPanel.tsx';
+import {
+  DeliveryDetailsPanel,
+  FulfillmentWorkflowTracker,
+  OrderTypeSelector,
+  PaymentMethodSelector,
+  PickupQrCard,
+  TakeawayDetailsPanel,
+} from './CustomerOrderExtras.tsx';
 
 interface CustomerMenuViewProps {
   restaurant: Restaurant;
   branchName?: string;
   branchCode?: string;
   branchCity?: string;
+  branches?: Branch[];
+  activeBranchId?: string;
+  fulfillmentSettings?: FulfillmentSettings;
   table: RestaurantTable;
   allTables: RestaurantTable[];
   categories: MenuCategory[];
@@ -72,6 +95,22 @@ interface CustomerMenuViewProps {
     discountAmount?: number;
     loyaltyPointsRedeemed?: number;
     loyaltyDiscountAmount?: number;
+    orderType?: OrderType;
+    branchId?: string;
+    deliveryAddress?: string;
+    deliveryLandmark?: string;
+    deliveryLat?: number;
+    deliveryLng?: number;
+    deliveryDistanceKm?: number;
+    deliveryInstructions?: string;
+    deliveryCharge?: number;
+    deliveryFeeWaived?: boolean;
+    pickupType?: 'asap' | 'scheduled';
+    pickupSlot?: string;
+    pickupInstructions?: string;
+    paymentGatewaySelected?: PaymentMethodKey;
+    paymentStatus?: OrderRecord['paymentStatus'];
+    estimatedPrepMinutes?: number;
   }) => OrderRecord;
   onRaiseServiceRequest: (type: ServiceRequestRecord['type'], note: string) => void;
 }
@@ -124,6 +163,9 @@ export function CustomerMenuView({
   branchName,
   branchCode,
   branchCity,
+  branches = [],
+  activeBranchId,
+  fulfillmentSettings,
   table,
   allTables,
   categories,
@@ -133,6 +175,27 @@ export function CustomerMenuView({
   onSubmitCustomerOrder,
   onRaiseServiceRequest,
 }: CustomerMenuViewProps) {
+  const effectiveSettings = fulfillmentSettings || DEFAULT_FULFILLMENT_SETTINGS;
+  const [orderType, setOrderType] = useState<OrderType>('dine_in');
+  const [selectedBranchId, setSelectedBranchId] = useState<string>(activeBranchId || branches[0]?.id || '');
+  const [savedAddresses, setSavedAddresses] = useState<SavedAddress[]>(() => {
+    try {
+      const raw = localStorage.getItem('dineflow_saved_addresses');
+      return raw ? (JSON.parse(raw) as SavedAddress[]) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [deliveryAddress, setDeliveryAddress] = useState('');
+  const [deliveryLandmark, setDeliveryLandmark] = useState('');
+  const [deliveryInstructions, setDeliveryInstructions] = useState('');
+  const [deliveryLat, setDeliveryLat] = useState<number | undefined>(undefined);
+  const [deliveryLng, setDeliveryLng] = useState<number | undefined>(undefined);
+  const [pickupType, setPickupType] = useState<'asap' | 'scheduled'>('asap');
+  const [pickupSlot, setPickupSlot] = useState<string>(effectiveSettings.pickupTimeSlots[0] || '');
+  const [pickupInstructions, setPickupInstructions] = useState('');
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethodKey>('online');
+
   const [selectedCat, setSelectedCat] = useState('all');
   const [vegOnly, setVegOnly] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -270,6 +333,16 @@ export function CustomerMenuView({
     const emailTrim = guestEmail.trim();
     if (emailTrim && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailTrim)) {
       errors.email = 'Enter a valid email address or leave it blank.';
+    }
+    if (orderType === 'delivery' && deliveryAddress.trim().length < 5) {
+      setToast('Please enter a full delivery address before placing your order.');
+      setCheckoutErrors(errors);
+      return false;
+    }
+    if (orderType === 'delivery' && !deliveryQuote.deliverable) {
+      setToast(deliveryQuote.reason || 'Delivery is unavailable for this order.');
+      setCheckoutErrors(errors);
+      return false;
     }
     setCheckoutErrors(errors);
     return Object.keys(errors).length === 0;
@@ -414,10 +487,70 @@ export function CustomerMenuView({
     () => calculateLocalTax(discountedSubtotal, restaurant.taxRate, restaurant.currency),
     [discountedSubtotal, restaurant.taxRate, restaurant.currency],
   );
+  const selectedBranch = useMemo(
+    () => branches.find((b) => b.id === selectedBranchId) || branches[0],
+    [branches, selectedBranchId],
+  );
+  const branchFulfillment = useMemo(
+    () => getEffectiveBranchFulfillment(effectiveSettings, selectedBranch?.id, selectedBranch),
+    [effectiveSettings, selectedBranch],
+  );
+  const deliveryQuote = useMemo(
+    () =>
+      calculateDeliveryQuote({
+        settings: effectiveSettings,
+        branchId: selectedBranch?.id,
+        branch: selectedBranch,
+        subtotal: discountedSubtotal,
+        customerLat: deliveryLat,
+        customerLng: deliveryLng,
+      }),
+    [effectiveSettings, selectedBranch, discountedSubtotal, deliveryLat, deliveryLng],
+  );
+  const effectiveDeliveryFee = orderType === 'delivery' && deliveryQuote.deliverable ? deliveryQuote.deliveryCharge : 0;
+  const payableTotal = Math.round((tax.totalAmount + effectiveDeliveryFee) * 100) / 100;
   const totalCount = cart.reduce((s, c) => s + c.quantity, 0);
 
+  const handleSaveAddress = (addr: SavedAddress) => {
+    setSavedAddresses((prev) => {
+      const next = [addr, ...prev].slice(0, 6);
+      try {
+        localStorage.setItem('dineflow_saved_addresses', JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+    setToast(`Saved "${addr.label}" address.`);
+  };
+
+  const handleDeleteAddress = (id: string) => {
+    setSavedAddresses((prev) => {
+      const next = prev.filter((a) => a.id !== id);
+      try {
+        localStorage.setItem('dineflow_saved_addresses', JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    if (activeBranchId && !selectedBranchId) {
+      setSelectedBranchId(activeBranchId);
+    } else if (!selectedBranchId && branches[0]?.id) {
+      setSelectedBranchId(branches[0].id);
+    }
+  }, [activeBranchId, branches, selectedBranchId]);
+
+  useEffect(() => {
+    const enabled = getEnabledPaymentMethodsForType(effectiveSettings, orderType);
+    if (enabled.length > 0 && !enabled.some((m) => m.key === paymentMethod)) {
+      setPaymentMethod(enabled[0].key);
+    }
+  }, [effectiveSettings, orderType, paymentMethod]);
+
   const trackedOrder = orders.find(
-    (o) => o.id === placedOrderId || (o.tableId === table.id && !['completed', 'cancelled'].includes(o.status)),
+    (o) =>
+      o.id === placedOrderId ||
+      (orderType === 'dine_in' && o.tableId === table.id && !['completed', 'cancelled'].includes(o.status)),
   );
 
   // Instant customer notification when Kitchen Chief approves with ETA, updates time, or food is ready
@@ -712,7 +845,8 @@ export function CustomerMenuView({
   };
 
   const handleCheckout = async () => {
-    if (!cart.length || !table.qrActive) return;
+    if (!cart.length) return;
+    if (orderType === 'dine_in' && !table.qrActive) return;
     if (!validateCheckoutFields()) return;
     setPlacing(true);
     try {
@@ -727,6 +861,8 @@ export function CustomerMenuView({
       const trimmedEmail = guestEmail.trim();
       const nowIso = new Date().toISOString();
       const effectivePriority = scheduledFor ? 'scheduled' : orderPriority;
+      const isCashOnFulfillment = paymentMethod === 'cod' || paymentMethod === 'cop' || paymentMethod === 'cash';
+      const isNonDineInPrepaid = orderType !== 'dine_in' && !isCashOnFulfillment;
       const createdOrder = onSubmitCustomerOrder({
         cart,
         customerName: trimmedName,
@@ -742,12 +878,33 @@ export function CustomerMenuView({
         cookingNotes: cookingNotes.trim(),
         priority: effectivePriority,
         scheduledFor: scheduledFor || undefined,
-        sourceOverride: kioskMode ? 'kiosk' : 'qr',
+        sourceOverride: orderType === 'dine_in' ? (kioskMode ? 'kiosk' : 'qr') : 'pos',
         groupParticipants: groupParticipants.length > 0 ? groupParticipants : undefined,
         couponCode: appliedCoupon || undefined,
         discountAmount: totalDiscountAmount > 0 ? totalDiscountAmount : undefined,
         loyaltyPointsRedeemed: loyaltyPointsRedeemed > 0 ? loyaltyPointsRedeemed : undefined,
         loyaltyDiscountAmount: loyaltyDiscountAmount > 0 ? loyaltyDiscountAmount : undefined,
+        orderType,
+        branchId: selectedBranch?.id || activeBranchId,
+        deliveryAddress: orderType === 'delivery' ? deliveryAddress.trim() : undefined,
+        deliveryLandmark: orderType === 'delivery' ? deliveryLandmark.trim() || undefined : undefined,
+        deliveryLat: orderType === 'delivery' ? deliveryLat : undefined,
+        deliveryLng: orderType === 'delivery' ? deliveryLng : undefined,
+        deliveryDistanceKm: orderType === 'delivery' ? deliveryQuote.distanceKm ?? undefined : undefined,
+        deliveryInstructions: orderType === 'delivery' ? deliveryInstructions.trim() || undefined : undefined,
+        deliveryCharge: orderType === 'delivery' ? effectiveDeliveryFee : 0,
+        deliveryFeeWaived: orderType === 'delivery' ? deliveryQuote.freeDeliveryWaived : false,
+        pickupType: orderType === 'takeaway' ? pickupType : undefined,
+        pickupSlot: orderType === 'takeaway' ? (pickupType === 'scheduled' ? pickupSlot : `ASAP (~${branchFulfillment.pickupPrepMinutes} mins)`) : undefined,
+        pickupInstructions: orderType === 'takeaway' ? pickupInstructions.trim() || undefined : undefined,
+        paymentGatewaySelected: paymentMethod,
+        paymentStatus: isNonDineInPrepaid ? 'paid' : 'unpaid',
+        estimatedPrepMinutes:
+          orderType === 'delivery'
+            ? deliveryQuote.estimatedDeliveryMinutes
+            : orderType === 'takeaway'
+              ? branchFulfillment.pickupPrepMinutes
+              : undefined,
       });
       setPlacedOrderId(createdOrder.id);
       setConfirmedOrder(createdOrder);
@@ -768,7 +925,13 @@ export function CustomerMenuView({
       setCookingNotes('');
       setCheckoutErrors({});
       setCheckoutStep('confirmed');
-      setToast(`Order ${createdOrder.orderNumber} confirmed and sent to your waiter!`);
+      setToast(
+        orderType === 'delivery'
+          ? `Delivery order ${createdOrder.orderNumber} sent to kitchen!`
+          : orderType === 'takeaway'
+            ? `Takeaway order ${createdOrder.orderNumber} confirmed! Check your pickup PIN.`
+            : `Order ${createdOrder.orderNumber} confirmed and sent to your waiter!`,
+      );
     } catch (error) {
       setToast(error instanceof Error ? error.message : 'Unable to submit order.');
     } finally {
@@ -824,44 +987,72 @@ export function CustomerMenuView({
               {restaurant.taxLabel || `Tax ${restaurant.taxRate}%`}
             </p>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <label className="sr-only" htmlFor="qr-table-select">Select Table</label>
-            <select
-              id="qr-table-select"
-              value={table.id}
-              onChange={(e) => onSwitchTable(e.target.value)}
-              className="text-xs font-semibold bg-white/95 text-slate-900 rounded-lg px-3 py-2 border border-white/40"
-            >
-              {allTables.map((t) => (
-                <option key={t.id} value={t.id}>
-                  Table {t.tableNumber} ({t.section})
-                </option>
-              ))}
-            </select>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {orderType === 'dine_in' && (
+              <>
+                <label className="sr-only" htmlFor="qr-table-select">Select Table</label>
+                <select
+                  id="qr-table-select"
+                  value={table.id}
+                  onChange={(e) => onSwitchTable(e.target.value)}
+                  className="text-xs font-semibold bg-white/95 text-slate-900 rounded-lg px-3 py-2 border border-white/40 min-h-[38px]"
+                >
+                  {allTables.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      Table {t.tableNumber} ({t.section})
+                    </option>
+                  ))}
+                </select>
+              </>
+            )}
             <button
               type="button"
               onClick={() => setOpenVoiceSignal((n) => n + 1)}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-white text-slate-900 rounded-lg hover:bg-orange-50 whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-white text-slate-900 rounded-lg hover:bg-orange-50 whitespace-nowrap min-h-[38px]"
             >
               <Mic className="w-3.5 h-3.5 text-orange-600" /> Voice Order
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                onRaiseServiceRequest('call_waiter', `Assistance requested at ${table.tableNumber}`);
-                setToast(`Waiter notified for Table ${table.tableNumber}.`);
-              }}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-orange-600 text-white rounded-lg hover:bg-orange-700 whitespace-nowrap"
-            >
-              <BellRing className="w-3.5 h-3.5" /> Call Waiter
-            </button>
+            {orderType === 'dine_in' && (
+              <button
+                type="button"
+                onClick={() => {
+                  onRaiseServiceRequest('call_waiter', `Assistance requested at ${table.tableNumber}`);
+                  setToast(`Waiter notified for Table ${table.tableNumber}.`);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-orange-600 text-white rounded-lg hover:bg-orange-700 whitespace-nowrap min-h-[38px]"
+              >
+                <BellRing className="w-3.5 h-3.5" /> Call Waiter
+              </button>
+            )}
           </div>
         </div>
       </div>
 
-      {!table.qrActive && (
+      {/* Unified Order Type Selector (Dine-In / Delivery / Takeaway) */}
+      <div className="bg-white border border-slate-200 rounded-2xl p-3.5 space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-xs font-bold text-slate-900">Choose Order Type</p>
+          <span className={`rounded border px-2 py-0.5 text-[10px] font-bold ${ORDER_TYPE_META[orderType].badgeClass}`}>
+            {ORDER_TYPE_META[orderType].label}
+            {orderType === 'dine_in' ? ` · Table ${table.tableNumber}` : selectedBranch ? ` · ${selectedBranch.name}` : ''}
+          </span>
+        </div>
+        <OrderTypeSelector
+          value={orderType}
+          deliveryEnabled={branchFulfillment.deliveryEnabled}
+          takeawayEnabled={branchFulfillment.takeawayEnabled}
+          onChange={(next) => {
+            setOrderType(next);
+            if (next === 'takeaway' && !pickupSlot && effectiveSettings.pickupTimeSlots[0]) {
+              setPickupSlot(effectiveSettings.pickupTimeSlots[0]);
+            }
+          }}
+        />
+      </div>
+
+      {orderType === 'dine_in' && !table.qrActive && (
         <div className="bg-red-50 border border-red-200 text-red-800 rounded-xl px-4 py-3 text-sm">
-          QR ordering for Table {table.tableNumber} is currently paused. Please ask a waiter to reactivate it or switch tables.
+          QR ordering for Table {table.tableNumber} is currently paused. Please ask a waiter to reactivate it, switch tables, or order Delivery / Takeaway.
         </div>
       )}
 
@@ -897,10 +1088,22 @@ export function CustomerMenuView({
 
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
               <div>
-                <p className="text-xs text-violet-600 font-semibold">Live Order Tracker</p>
+                <div className="flex items-center gap-2">
+                  <p className="text-xs text-violet-600 font-semibold">Live Order Tracker</p>
+                  {trackedOrder.orderType && (
+                    <span className={`rounded border px-1.5 py-0.5 text-[10px] font-bold ${ORDER_TYPE_META[trackedOrder.orderType].badgeClass}`}>
+                      {ORDER_TYPE_META[trackedOrder.orderType].shortLabel}
+                    </span>
+                  )}
+                </div>
                 <h2 className="text-base font-bold text-slate-900">
-                  {trackedOrder.orderNumber} · Table {trackedOrder.tableNumber} ·{' '}
-                  {ORDER_STATUS_META[trackedOrder.status].label}
+                  {trackedOrder.orderNumber} ·{' '}
+                  {trackedOrder.orderType === 'delivery'
+                    ? 'Delivery'
+                    : trackedOrder.orderType === 'takeaway'
+                      ? 'Takeaway Pickup'
+                      : `Table ${trackedOrder.tableNumber}`}{' '}
+                  · {ORDER_STATUS_META[trackedOrder.status].label}
                 </h2>
                 {(trackedOrder.customerPhone || trackedOrder.whatsappUpdatesConsent) && (
                   <p className="text-xs text-slate-500 mt-0.5 flex items-center gap-1.5 flex-wrap">
@@ -942,6 +1145,19 @@ export function CustomerMenuView({
                 </button>
               </div>
             </div>
+
+            {(trackedOrder.orderType === 'delivery' || trackedOrder.orderType === 'takeaway') && (
+              <div className="space-y-3">
+                <FulfillmentWorkflowTracker order={trackedOrder} />
+                {trackedOrder.orderType === 'takeaway' && <PickupQrCard order={trackedOrder} />}
+                {trackedOrder.orderType === 'delivery' && trackedOrder.deliveryAddress && (
+                  <p className="text-xs text-slate-600">
+                    <strong>Delivering to:</strong> {trackedOrder.deliveryAddress}
+                    {trackedOrder.deliveryInstructions ? ` · Note: ${trackedOrder.deliveryInstructions}` : ''}
+                  </p>
+                )}
+              </div>
+            )}
 
             {/* Kitchen Chief ETA Banner */}
             {trackedOrder.estimatedPrepMinutes && countdown && !['served', 'completed', 'cancelled', 'ready'].includes(trackedOrder.status) ? (
@@ -1183,8 +1399,8 @@ export function CustomerMenuView({
                 )}
               </div>
 
-              <div className="flex items-center justify-between pt-2 border-t border-slate-100">
-                <div className="font-mono tabular-nums">
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                <div className="font-mono tabular-nums min-w-0">
                   <span className="text-base font-bold text-slate-900">
                     {formatMoney(item.discountPrice ?? item.price, restaurant.currency)}
                   </span>
@@ -1194,21 +1410,23 @@ export function CustomerMenuView({
                     </span>
                   )}
                 </div>
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {orderType === 'dine_in' && (
+                    <button
+                      type="button"
+                      disabled={!item.available || !table.qrActive}
+                      onClick={() => addCurrentItemToGroup(item)}
+                      className="px-2.5 py-2 text-[11px] font-medium border border-slate-200 text-slate-600 rounded-lg hover:border-blue-300 hover:text-blue-700 disabled:opacity-40 min-h-[40px]"
+                      title="Add to shared group table cart"
+                    >
+                      + Group
+                    </button>
+                  )}
                   <button
                     type="button"
-                    disabled={!item.available || !table.qrActive}
-                    onClick={() => addCurrentItemToGroup(item)}
-                    className="px-2.5 py-2 text-[11px] font-medium border border-slate-200 text-slate-600 rounded-lg hover:border-blue-300 hover:text-blue-700 disabled:opacity-40 min-h-[38px]"
-                    title="Add to shared group table cart"
-                  >
-                    + Group
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!item.available || !table.qrActive}
+                    disabled={!item.available || (orderType === 'dine_in' && !table.qrActive)}
                     onClick={() => openCustomize(item)}
-                    className="px-4 py-2 text-xs font-semibold bg-orange-600 text-white rounded-lg hover:bg-orange-700 disabled:opacity-40 min-h-[38px]"
+                    className="px-4 py-2 text-xs font-semibold bg-orange-600 text-white rounded-lg hover:bg-orange-700 disabled:opacity-40 min-h-[40px]"
                   >
                     {item.available ? 'Add +' : 'Sold Out'}
                   </button>
@@ -1220,19 +1438,22 @@ export function CustomerMenuView({
       </div>
 
       {/* Floating Cart & Voice Order Bar (compact, respects mobile sticky cap) */}
-      <div className="fixed bottom-4 left-4 right-4 z-40 max-w-2xl mx-auto flex items-center gap-2.5">
+      <div className="fixed bottom-3 sm:bottom-4 left-3 right-3 sm:left-4 sm:right-4 z-40 max-w-2xl mx-auto flex items-center gap-2">
         {totalCount > 0 ? (
           <button
             type="button"
             onClick={() => openCartDrawer('cart')}
-            className="flex-1 h-13 px-5 bg-slate-900 text-white rounded-xl shadow-xl flex items-center justify-between hover:bg-slate-800 transition-colors"
+            className="flex-1 min-w-0 min-h-[52px] px-3.5 sm:px-5 bg-slate-900 text-white rounded-xl shadow-xl flex items-center justify-between gap-2 hover:bg-slate-800 transition-colors"
           >
-            <span className="flex items-center gap-2.5 text-sm font-semibold">
-              <ShoppingBag className="w-4 h-4 text-orange-400" />
-              {totalCount} {totalCount === 1 ? 'item' : 'items'} · Table {table.tableNumber}
+            <span className="flex items-center gap-2 text-xs sm:text-sm font-semibold min-w-0 truncate">
+              <ShoppingBag className="w-4 h-4 text-orange-400 shrink-0" />
+              <span className="truncate">
+                {totalCount} {totalCount === 1 ? 'item' : 'items'} ·{' '}
+                {orderType === 'dine_in' ? `Table ${table.tableNumber}` : ORDER_TYPE_META[orderType].label}
+              </span>
             </span>
-            <span className="text-sm font-mono font-bold tabular-nums">
-              {formatMoney(tax.totalAmount, restaurant.currency)} · Checkout →
+            <span className="text-xs sm:text-sm font-mono font-bold tabular-nums shrink-0">
+              {formatMoney(payableTotal, restaurant.currency)} · Checkout →
             </span>
           </button>
         ) : (
@@ -1381,16 +1602,23 @@ export function CustomerMenuView({
                       <ArrowLeft className="w-4 h-4" />
                     </button>
                   )}
-                  <div>
-                    <h2 className="text-lg font-bold text-slate-900">
+                  <div className="min-w-0">
+                    <h2 className="text-base sm:text-lg font-bold text-slate-900 truncate">
                       {checkoutStep === 'cart'
-                        ? 'Your Table Order'
+                        ? orderType === 'delivery'
+                          ? 'Your Delivery Order'
+                          : orderType === 'takeaway'
+                            ? 'Your Takeaway Order'
+                            : 'Your Table Order'
                         : checkoutStep === 'checkout'
                           ? 'Checkout Details'
                           : 'Order Confirmed'}
                     </h2>
-                    <p className="text-xs text-slate-500">
-                      {restaurant.name} · Table {table.tableNumber}
+                    <p className="text-xs text-slate-500 truncate">
+                      {restaurant.name} ·{' '}
+                      {orderType === 'dine_in'
+                        ? `Table ${table.tableNumber}`
+                        : selectedBranch?.name || ORDER_TYPE_META[orderType].label}
                     </p>
                   </div>
                 </div>
@@ -1683,9 +1911,17 @@ export function CustomerMenuView({
                           <span className="font-mono tabular-nums">{formatMoney(tax.taxAmount, restaurant.currency)}</span>
                         </div>
                       )}
+                      {orderType === 'delivery' && (
+                        <div className="flex justify-between text-sky-700 font-medium">
+                          <span>Delivery Charge</span>
+                          <span className="font-mono tabular-nums">
+                            {effectiveDeliveryFee === 0 ? 'FREE' : formatMoney(effectiveDeliveryFee, restaurant.currency)}
+                          </span>
+                        </div>
+                      )}
                       <div className="flex justify-between font-bold text-sm text-slate-900 pt-1.5 border-t border-slate-200">
                         <span>Total</span>
-                        <span className="font-mono tabular-nums">{formatMoney(tax.totalAmount, restaurant.currency)}</span>
+                        <span className="font-mono tabular-nums">{formatMoney(payableTotal, restaurant.currency)}</span>
                       </div>
                     </div>
 
@@ -1718,7 +1954,8 @@ export function CustomerMenuView({
                 <div className="bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
                   <div className="min-w-0">
                     <p className="font-semibold text-slate-900">
-                      {totalCount} {totalCount === 1 ? 'item' : 'items'} · Table {table.tableNumber}
+                      {totalCount} {totalCount === 1 ? 'item' : 'items'} · {ORDER_TYPE_META[orderType].label}
+                      {orderType === 'dine_in' ? ` · Table ${table.tableNumber}` : ''}
                     </p>
                     <p className="text-slate-500 truncate">
                       {cart.map((c) => `${c.quantity}× ${c.product.name}`).join(', ')}
@@ -1726,7 +1963,7 @@ export function CustomerMenuView({
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
                     <span className="font-mono font-bold text-slate-900 tabular-nums">
-                      {formatMoney(tax.totalAmount, restaurant.currency)}
+                      {formatMoney(payableTotal, restaurant.currency)}
                     </span>
                     <button
                       type="button"
@@ -1737,6 +1974,64 @@ export function CustomerMenuView({
                     </button>
                   </div>
                 </div>
+
+                <OrderTypeSelector
+                  value={orderType}
+                  deliveryEnabled={branchFulfillment.deliveryEnabled}
+                  takeawayEnabled={branchFulfillment.takeawayEnabled}
+                  onChange={setOrderType}
+                />
+
+                {orderType === 'delivery' && (
+                  <DeliveryDetailsPanel
+                    currency={restaurant.currency}
+                    branches={branches}
+                    selectedBranchId={selectedBranchId}
+                    onSelectBranch={setSelectedBranchId}
+                    savedAddresses={savedAddresses}
+                    onSaveAddress={handleSaveAddress}
+                    onDeleteAddress={handleDeleteAddress}
+                    address={deliveryAddress}
+                    onChangeAddress={setDeliveryAddress}
+                    landmark={deliveryLandmark}
+                    onChangeLandmark={setDeliveryLandmark}
+                    instructions={deliveryInstructions}
+                    onChangeInstructions={setDeliveryInstructions}
+                    lat={deliveryLat}
+                    lng={deliveryLng}
+                    onSelectLocation={(lat, lng) => {
+                      setDeliveryLat(lat);
+                      setDeliveryLng(lng);
+                    }}
+                    quote={deliveryQuote}
+                    branchLat={branchFulfillment.lat}
+                    branchLng={branchFulfillment.lng}
+                    branchName={selectedBranch?.name || branchName || restaurant.name}
+                  />
+                )}
+
+                {orderType === 'takeaway' && (
+                  <TakeawayDetailsPanel
+                    branches={branches}
+                    selectedBranchId={selectedBranchId}
+                    onSelectBranch={setSelectedBranchId}
+                    pickupType={pickupType}
+                    onChangePickupType={setPickupType}
+                    pickupSlot={pickupSlot}
+                    onChangePickupSlot={setPickupSlot}
+                    pickupSlots={effectiveSettings.pickupTimeSlots}
+                    prepMinutes={branchFulfillment.pickupPrepMinutes}
+                    instructions={pickupInstructions}
+                    onChangeInstructions={setPickupInstructions}
+                  />
+                )}
+
+                <PaymentMethodSelector
+                  settings={effectiveSettings}
+                  orderType={orderType}
+                  selected={paymentMethod}
+                  onSelect={setPaymentMethod}
+                />
 
                 {/* Customer Name & Mobile Number */}
                 <div className="space-y-3">
@@ -2011,21 +2306,29 @@ export function CustomerMenuView({
                     <span>{restaurant.currency === 'INR' ? `GST (${restaurant.taxRate}%)` : `VAT (${restaurant.taxRate}%)`}</span>
                     <span className="font-mono tabular-nums">{formatMoney(tax.taxAmount, restaurant.currency)}</span>
                   </div>
+                  {orderType === 'delivery' && (
+                    <div className="flex justify-between text-sky-700 font-medium">
+                      <span>Delivery Charge</span>
+                      <span className="font-mono tabular-nums">
+                        {effectiveDeliveryFee === 0 ? 'FREE' : formatMoney(effectiveDeliveryFee, restaurant.currency)}
+                      </span>
+                    </div>
+                  )}
                   <div className="flex justify-between font-bold text-sm text-slate-900 pt-1.5 border-t border-slate-200">
                     <span>Total Payable</span>
-                    <span className="font-mono tabular-nums">{formatMoney(tax.totalAmount, restaurant.currency)}</span>
+                    <span className="font-mono tabular-nums">{formatMoney(payableTotal, restaurant.currency)}</span>
                   </div>
                 </div>
 
                 <button
                   type="submit"
-                  disabled={placing || !table.qrActive}
+                  disabled={placing || (orderType === 'dine_in' && !table.qrActive) || (orderType === 'delivery' && !deliveryQuote.deliverable)}
                   className="w-full py-3.5 text-sm font-semibold bg-emerald-600 text-white rounded-xl hover:bg-emerald-700 disabled:opacity-50 inline-flex items-center justify-center gap-2"
                 >
                   <CheckCircle2 className="w-4 h-4" />
                   {placing
                     ? 'Confirming Order...'
-                    : `Confirm Order (${formatMoney(tax.totalAmount, restaurant.currency)})`}
+                    : `Confirm ${ORDER_TYPE_META[orderType].label} Order (${formatMoney(payableTotal, restaurant.currency)})`}
                 </button>
               </form>
             )}
@@ -2036,10 +2339,28 @@ export function CustomerMenuView({
                   <CheckCircle2 className="w-10 h-10 text-emerald-600 mx-auto" />
                   <h3 className="text-lg font-bold text-emerald-950">Order Confirmed!</h3>
                   <p className="text-xs text-emerald-800">
-                    Your order <span className="font-mono font-bold">{confirmedOrder.orderNumber}</span> for Table{' '}
-                    <span className="font-semibold">{confirmedOrder.tableNumber}</span> has been sent to your waiter.
+                    {confirmedOrder.orderType === 'delivery' ? (
+                      <>
+                        Your delivery order <span className="font-mono font-bold">{confirmedOrder.orderNumber}</span> has been sent to the kitchen.
+                        {confirmedOrder.estimatedPrepMinutes ? ` ETA ~${confirmedOrder.estimatedPrepMinutes} mins.` : ''}
+                      </>
+                    ) : confirmedOrder.orderType === 'takeaway' ? (
+                      <>
+                        Your takeaway order <span className="font-mono font-bold">{confirmedOrder.orderNumber}</span> is confirmed! Show your QR code or 6-digit PIN at pickup.
+                      </>
+                    ) : (
+                      <>
+                        Your order <span className="font-mono font-bold">{confirmedOrder.orderNumber}</span> for Table{' '}
+                        <span className="font-semibold">{confirmedOrder.tableNumber}</span> has been sent to your waiter.
+                      </>
+                    )}
                   </p>
                 </div>
+
+                {confirmedOrder.orderType === 'takeaway' && <PickupQrCard order={confirmedOrder} />}
+                {(confirmedOrder.orderType === 'delivery' || confirmedOrder.orderType === 'takeaway') && (
+                  <FulfillmentWorkflowTracker order={confirmedOrder} />
+                )}
 
                 <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-2 text-xs">
                   <div className="flex justify-between gap-2">

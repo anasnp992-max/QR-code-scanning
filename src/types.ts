@@ -41,6 +41,71 @@ export type DeliveryStatus =
   | 'failed'
   | 'returned_cancelled';
 
+export type TakeawayStatus =
+  | 'new'
+  | 'accepted'
+  | 'preparing'
+  | 'ready_for_pickup'
+  | 'picked_up'
+  | 'completed'
+  | 'cancelled';
+
+export type PaymentMethodKey =
+  | 'cash'
+  | 'card'
+  | 'online'
+  | 'cod'
+  | 'cop'
+  | 'upi'
+  | 'apple_pay'
+  | 'mada'
+  | 'stc_pay'
+  | 'tap'
+  | 'hyperpay'
+  | 'paytabs'
+  | 'tabby'
+  | 'tamara';
+
+export interface SavedAddress {
+  id: string;
+  label: string;
+  addressLine: string;
+  landmark?: string;
+  city?: string;
+  lat?: number;
+  lng?: number;
+  instructions?: string;
+  isDefault?: boolean;
+}
+
+export interface BranchFulfillmentConfig {
+  deliveryEnabled?: boolean;
+  takeawayEnabled?: boolean;
+  deliveryCharge?: number;
+  freeDeliveryThreshold?: number;
+  deliveryRadiusKm?: number;
+  minDeliveryOrderAmount?: number;
+  estimatedDeliveryMinutes?: number;
+  pickupPrepMinutes?: number;
+  pickupTimeSlots?: string[];
+  lat?: number;
+  lng?: number;
+}
+
+export interface FulfillmentSettings {
+  deliveryEnabled: boolean;
+  takeawayEnabled: boolean;
+  deliveryCharge: number;
+  freeDeliveryThreshold: number;
+  deliveryRadiusKm: number;
+  minDeliveryOrderAmount: number;
+  estimatedDeliveryMinutes: number;
+  pickupPrepMinutes: number;
+  pickupTimeSlots: string[];
+  paymentMethods: Record<PaymentMethodKey, boolean>;
+  branchOverrides: Record<string, BranchFulfillmentConfig>;
+}
+
 export interface PriorityChangeEntry {
   at: string;
   by: string;
@@ -98,6 +163,10 @@ export interface Branch {
   taxRate?: number;
   openingHours?: string;
   isActive: boolean;
+  deliveryEnabled?: boolean;
+  takeawayEnabled?: boolean;
+  lat?: number;
+  lng?: number;
   createdAt?: unknown;
 }
 
@@ -233,7 +302,24 @@ export interface OrderRecord {
   promisedDeliveryAtMs?: number;
   deliveryStatus?: DeliveryStatus;
   deliveryAddress?: string;
+  deliveryLandmark?: string;
+  deliveryLat?: number;
+  deliveryLng?: number;
+  deliveryDistanceKm?: number;
+  deliveryInstructions?: string;
+  deliveryCharge?: number;
+  deliveryFeeWaived?: boolean;
   assignedDriver?: string;
+  deliveryDriverPhone?: string;
+  takeawayStatus?: TakeawayStatus;
+  pickupType?: 'asap' | 'scheduled';
+  pickupSlot?: string;
+  pickupInstructions?: string;
+  pickupPin?: string;
+  pickupQrPayload?: string;
+  pickupVerifiedAt?: string;
+  pickupVerifiedBy?: string;
+  paymentGatewaySelected?: PaymentMethodKey;
   actualHandoverAtMs?: number;
   pickedUpAtMs?: number;
   deliveredAtMs?: number;
@@ -540,7 +626,23 @@ export interface StaffTask {
 // ---------- Split / Multi-Method Settlements & Reconciliation ----------
 export interface SettlementLeg {
   payerName: string;
-  method: 'upi' | 'card' | 'cash' | 'wallet' | 'loyalty';
+  method:
+    | 'upi'
+    | 'card'
+    | 'cash'
+    | 'online'
+    | 'cod'
+    | 'cop'
+    | 'wallet'
+    | 'loyalty'
+    | 'apple_pay'
+    | 'mada'
+    | 'stc_pay'
+    | 'tap'
+    | 'hyperpay'
+    | 'paytabs'
+    | 'tabby'
+    | 'tamara';
   amount: number;
 }
 

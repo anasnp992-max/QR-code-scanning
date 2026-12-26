@@ -1,13 +1,20 @@
 import { useMemo, useState } from 'react';
-import { History, Plus, Printer, Search, ShieldCheck, X } from 'lucide-react';
+import { Bike, History, KeyRound, Plus, Printer, Search, ShieldCheck, ShoppingBag, X } from 'lucide-react';
 import type {
   AuditLogRecord,
+  DeliveryStatus,
   MenuProduct,
   OrderRecord,
   OrderStatus,
+  OrderType,
   Restaurant,
 } from '../types.ts';
 import { formatMoney, ORDER_STATUS_META } from '../lib/format.ts';
+import {
+  ORDER_TYPE_META,
+  TAKEAWAY_STATUS_META,
+  getEffectiveOrderType,
+} from '../lib/fulfillment.ts';
 import {
   assessDeliveryDelayRisk,
   DELIVERY_STATUS_META,
@@ -23,6 +30,8 @@ interface OrdersViewProps {
   onCancelOrder: (orderId: string, reason: string) => void;
   onAddItemToOrder: (orderId: string, product: MenuProduct) => void;
   onPrintKot: (order: OrderRecord) => void;
+  onUpdateDeliveryStatus?: (orderId: string, nextStatus: DeliveryStatus, assignedDriver?: string, driverPhone?: string) => void;
+  onVerifyPickupPin?: (orderId: string, pin: string) => Promise<{ ok: boolean; error?: string }>;
   canEdit?: boolean;
   canDelete?: boolean;
   canApprove?: boolean;
@@ -48,31 +57,40 @@ export function OrdersView({
   onCancelOrder,
   onAddItemToOrder,
   onPrintKot,
+  onUpdateDeliveryStatus,
+  onVerifyPickupPin,
   canEdit = true,
   canDelete = true,
   canApprove = true,
 }: OrdersViewProps) {
   const [statusFilter, setStatusFilter] = useState<'all' | OrderStatus>('all');
+  const [orderTypeFilter, setOrderTypeFilter] = useState<'all' | OrderType>('all');
   const [queryText, setQueryText] = useState('');
   const [editingOrder, setEditingOrder] = useState<OrderRecord | null>(null);
   const [showAuditFor, setShowAuditFor] = useState<OrderRecord | null>(null);
   const [cancelReason, setCancelReason] = useState('');
   const [cancellingOrder, setCancellingOrder] = useState<OrderRecord | null>(null);
   const [validatingOrder, setValidatingOrder] = useState<OrderRecord | null>(null);
+  const [verifyingPickupFor, setVerifyingPickupFor] = useState<OrderRecord | null>(null);
+  const [pickupPinInput, setPickupPinInput] = useState('');
+  const [pickupVerifyError, setPickupVerifyError] = useState('');
+  const [pickupVerifyBusy, setPickupVerifyBusy] = useState(false);
 
   const filtered = useMemo(() => {
     const q = queryText.trim().toLowerCase();
     return orders
+      .filter((o) => (orderTypeFilter === 'all' ? true : getEffectiveOrderType(o) === orderTypeFilter))
       .filter((o) => (statusFilter === 'all' ? true : o.status === statusFilter))
       .filter((o) =>
         !q
           ? true
           : o.orderNumber.toLowerCase().includes(q) ||
             o.tableNumber.toLowerCase().includes(q) ||
-            o.customerName.toLowerCase().includes(q),
+            o.customerName.toLowerCase().includes(q) ||
+            (o.pickupPin || '').includes(q),
       )
       .sort((a, b) => b.createdAtMs - a.createdAtMs);
-  }, [orders, statusFilter, queryText]);
+  }, [orders, statusFilter, orderTypeFilter, queryText]);
 
   const activeAudit = useMemo(() => {
     if (!showAuditFor) return [];
@@ -99,6 +117,47 @@ export function OrdersView({
             className="w-full pl-9 pr-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-orange-500/30 focus:border-orange-500"
           />
         </div>
+      </div>
+
+      {/* Order Type Filter Bar */}
+      <div className="flex flex-wrap items-center gap-2">
+        {(
+          [
+            { key: 'all', label: 'All Channels' },
+            { key: 'dine_in', label: 'Dine-In' },
+            { key: 'delivery', label: 'Delivery' },
+            { key: 'takeaway', label: 'Takeaway / Pickup' },
+          ] as const
+        ).map((ch) => {
+          const count =
+            ch.key === 'all'
+              ? orders.length
+              : orders.filter((o) => getEffectiveOrderType(o) === ch.key).length;
+          const active = orderTypeFilter === ch.key;
+          return (
+            <button
+              key={ch.key}
+              type="button"
+              onClick={() => setOrderTypeFilter(ch.key)}
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-bold transition ${
+                active
+                  ? ch.key === 'delivery'
+                    ? 'border-sky-600 bg-sky-600 text-white'
+                    : ch.key === 'takeaway'
+                      ? 'border-emerald-600 bg-emerald-600 text-white'
+                      : 'border-slate-900 bg-slate-900 text-white'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              {ch.key === 'delivery' && <Bike className="w-3.5 h-3.5" />}
+              {ch.key === 'takeaway' && <ShoppingBag className="w-3.5 h-3.5" />}
+              {ch.label}
+              <span className={`font-mono text-[11px] ${active ? 'text-white/80' : 'text-slate-400'}`}>
+                {count}
+              </span>
+            </button>
+          );
+        })}
       </div>
 
       {/* Interactive Filter Tabs */}
@@ -131,7 +190,7 @@ export function OrdersView({
             <thead className="bg-slate-50 border-b border-slate-200 text-xs text-slate-500 text-left">
               <tr>
                 <th className="py-3 px-4 font-medium">Order</th>
-                <th className="py-3 px-3 font-medium">Table</th>
+                <th className="py-3 px-3 font-medium">Channel / Table</th>
                 <th className="py-3 px-3 font-medium">Guest &amp; Items</th>
                 <th className="py-3 px-3 font-medium">Status</th>
                 <th className="py-3 px-3 font-medium text-right">Total</th>
@@ -149,6 +208,8 @@ export function OrdersView({
                 filtered.map((order) => {
                   const statusMeta = ORDER_STATUS_META[order.status];
                   const isTerminal = order.status === 'completed' || order.status === 'cancelled';
+                  const effType = getEffectiveOrderType(order);
+                  const typeMeta = ORDER_TYPE_META[effType];
 
                   return (
                     <tr key={order.id} className="hover:bg-slate-50/70 transition-colors">
@@ -164,8 +225,19 @@ export function OrdersView({
                           })}
                         </div>
                       </td>
-                      <td className="py-3 px-3 font-mono font-bold text-slate-900 whitespace-nowrap">
-                        {order.tableNumber}
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        <span className={`inline-block rounded border px-1.5 py-0.5 text-[10px] font-bold ${typeMeta.badgeClass}`}>
+                          {typeMeta.shortLabel}
+                        </span>
+                        <div className="mt-0.5 text-xs font-mono font-bold text-slate-900">
+                          {effType === 'dine_in'
+                            ? order.tableNumber
+                            : effType === 'takeaway'
+                              ? order.pickupPin
+                                ? `PIN ${order.pickupPin}`
+                                : 'Pickup'
+                              : order.assignedDriver || 'Unassigned'}
+                        </div>
                       </td>
                       <td className="py-3 px-3 min-w-[200px]">
                         <div className="font-medium text-slate-900 flex items-center gap-1.5 flex-wrap">
@@ -192,8 +264,13 @@ export function OrdersView({
                         <div className="text-[11px] text-slate-500">
                           {order.estimatedPrepMinutes ? `${order.estimatedPrepMinutes}m ETA · ` : ''}
                           {order.orderType === 'delivery' || order.deliveryStatus ? (
-                            <span className="text-slate-700 font-medium">
+                            <span className="text-sky-700 font-medium">
                               Delivery: {DELIVERY_STATUS_META[order.deliveryStatus || 'pending_preparation'].label}
+                            </span>
+                          ) : order.orderType === 'takeaway' ? (
+                            <span className="text-emerald-700 font-medium">
+                              {TAKEAWAY_STATUS_META[order.takeawayStatus || 'new'].label}
+                              {order.pickupSlot ? ` · ${order.pickupSlot}` : ''}
                             </span>
                           ) : (
                             <span className="capitalize">Supplier: {order.supplierStatus || 'received'}</span>
@@ -211,9 +288,49 @@ export function OrdersView({
                       </td>
                       <td className="py-3 px-3 text-right font-mono tabular-nums font-semibold text-slate-900 whitespace-nowrap">
                         {formatMoney(order.totalAmount, restaurant.currency)}
+                        {order.deliveryCharge ? (
+                          <div className="text-[10px] font-normal text-sky-700">
+                            incl. {formatMoney(order.deliveryCharge, restaurant.currency)} fee
+                          </div>
+                        ) : null}
                       </td>
                       <td className="py-3 px-4 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1.5">
+                          {effType === 'takeaway' && !isTerminal && onVerifyPickupPin && !order.pickupVerifiedAt && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setVerifyingPickupFor(order);
+                                setPickupPinInput('');
+                                setPickupVerifyError('');
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold bg-emerald-600 text-white rounded-md hover:bg-emerald-700 transition-colors"
+                            >
+                              <KeyRound className="w-3.5 h-3.5" />
+                              Verify Pickup
+                            </button>
+                          )}
+                          {effType === 'delivery' && !isTerminal && onUpdateDeliveryStatus && (() => {
+                            const cur = order.deliveryStatus || 'pending_preparation';
+                            const meta = DELIVERY_STATUS_META[cur];
+                            if (!meta?.next) return null;
+                            return (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onUpdateDeliveryStatus(
+                                    order.id,
+                                    meta.next!,
+                                    order.assignedDriver || 'Rider 1',
+                                    order.deliveryDriverPhone,
+                                  )
+                                }
+                                className="px-2.5 py-1.5 text-xs font-semibold bg-sky-600 text-white rounded-md hover:bg-sky-700 transition-colors"
+                              >
+                                {meta.nextLabel}
+                              </button>
+                            );
+                          })()}
                           {statusMeta.next && canApprove && (
                             <button
                               type="button"
@@ -482,6 +599,87 @@ export function OrdersView({
           </div>
         );
       })()}
+
+      {/* Cashier Takeaway Pickup PIN Verification Modal */}
+      {verifyingPickupFor && onVerifyPickupPin && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!/^\d{6}$/.test(pickupPinInput.trim())) {
+                setPickupVerifyError('Enter the 6-digit pickup PIN shown on the customer QR/receipt.');
+                return;
+              }
+              setPickupVerifyBusy(true);
+              setPickupVerifyError('');
+              try {
+                const res = await onVerifyPickupPin(verifyingPickupFor.id, pickupPinInput.trim());
+                if (!res.ok) {
+                  setPickupVerifyError(res.error || 'PIN verification failed.');
+                  return;
+                }
+                setVerifyingPickupFor(null);
+              } finally {
+                setPickupVerifyBusy(false);
+              }
+            }}
+            className="w-full max-w-sm rounded-2xl bg-white border border-slate-200 shadow-xl p-5 space-y-4"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 flex items-center gap-1.5">
+                  <KeyRound className="w-4 h-4 text-emerald-600" />
+                  Verify Takeaway Pickup
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {verifyingPickupFor.orderNumber} · {verifyingPickupFor.customerName}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setVerifyingPickupFor(null)}
+                className="p-1 text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Customer 6-Digit Pickup PIN
+              </label>
+              <input
+                type="text"
+                inputMode="numeric"
+                maxLength={6}
+                autoFocus
+                value={pickupPinInput}
+                onChange={(e) => setPickupPinInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                placeholder="000000"
+                className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-center font-mono text-xl font-black tracking-[0.3em] text-slate-900"
+              />
+            </div>
+            {pickupVerifyError && (
+              <p className="text-xs font-semibold text-rose-600">{pickupVerifyError}</p>
+            )}
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setVerifyingPickupFor(null)}
+                className="px-3.5 py-2 text-xs font-semibold border border-slate-200 rounded-lg text-slate-700"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={pickupVerifyBusy || pickupPinInput.length !== 6}
+                className="px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50"
+              >
+                {pickupVerifyBusy ? 'Verifying…' : 'Confirm Handover'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

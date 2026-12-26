@@ -19,6 +19,7 @@ export const ALLOWED_LOCAL_COLLECTIONS = new Set([
   'notifications',
   'auditLogs',
   'advanced',
+  'fulfillmentSettings',
 ]);
 
 export const PUBLIC_MENU_COLLECTIONS = [
@@ -27,6 +28,7 @@ export const PUBLIC_MENU_COLLECTIONS = [
   'categories',
   'products',
   'tables',
+  'fulfillmentSettings',
 ] as const;
 
 let dbInstance: DatabaseSync | null = null;

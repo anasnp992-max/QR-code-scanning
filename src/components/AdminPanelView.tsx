@@ -3,6 +3,7 @@ import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxi
 import {
   Archive,
   ArrowRightLeft,
+  Bike,
   Building2,
   Check,
   Edit3,
@@ -18,6 +19,7 @@ import {
 import type {
   AuditLogRecord,
   Branch,
+  FulfillmentSettings,
   MenuCategory,
   MenuProduct,
   OrderRecord,
@@ -28,7 +30,9 @@ import type {
 import { hasEffectivePermission, type EffectiveRbacSession } from '../lib/rbacCatalog.ts';
 import type { CsvImportPreview } from '../lib/menuCsv.ts';
 import { formatMoney } from '../lib/format.ts';
+import { DEFAULT_FULFILLMENT_SETTINGS } from '../lib/fulfillment.ts';
 import { AdminBackupCenter } from './AdminBackupCenter.tsx';
+import { AdminFulfillmentSettings } from './AdminFulfillmentSettings.tsx';
 import { AdminMenuEditor } from './AdminMenuEditor.tsx';
 import { AdminRolePermissions } from './AdminRolePermissions.tsx';
 
@@ -63,6 +67,8 @@ interface AdminPanelViewProps {
   onDeleteCategory: (categoryId: string) => void;
   onBulkImportMenu?: (preview: CsvImportPreview) => void;
   onBackupRestored?: () => void;
+  fulfillmentSettings?: FulfillmentSettings;
+  onSaveFulfillmentSettings?: (next: FulfillmentSettings) => Promise<void>;
   onNavigate: (target: 'orders' | 'inventory' | 'permissions' | 'tables' | 'menu') => void;
 }
 
@@ -97,6 +103,8 @@ export function AdminPanelView({
   onDeleteCategory,
   onBulkImportMenu,
   onBackupRestored,
+  fulfillmentSettings,
+  onSaveFulfillmentSettings,
   onNavigate,
 }: AdminPanelViewProps) {
   const canViewOverview =
@@ -107,17 +115,19 @@ export function AdminPanelView({
     !rbacSession || hasEffectivePermission(rbacSession, 'food_products', 'view');
   const canViewRoles = Boolean(canViewRbac && rbacSession && rbacToken);
   const canViewBackups = Boolean(rbacSession?.isSuperAdmin && rbacToken);
+  const canViewFulfillment = Boolean(onSaveFulfillmentSettings);
 
   const allowedTabs = useMemo(() => {
-    const list: ('overview' | 'menu' | 'roles' | 'backups')[] = [];
+    const list: ('overview' | 'menu' | 'fulfillment' | 'roles' | 'backups')[] = [];
     if (canViewOverview) list.push('overview');
     if (canViewMenu) list.push('menu');
+    if (canViewFulfillment) list.push('fulfillment');
     if (canViewRoles) list.push('roles');
     if (canViewBackups) list.push('backups');
     return list;
-  }, [canViewOverview, canViewMenu, canViewRoles, canViewBackups]);
+  }, [canViewOverview, canViewMenu, canViewFulfillment, canViewRoles, canViewBackups]);
 
-  const [activeTab, setActiveTab] = useState<'overview' | 'menu' | 'roles' | 'backups'>(
+  const [activeTab, setActiveTab] = useState<'overview' | 'menu' | 'fulfillment' | 'roles' | 'backups'>(
     () => allowedTabs[0] || 'overview',
   );
 
@@ -345,6 +355,19 @@ export function AdminPanelView({
                 <UtensilsCrossed className="w-3.5 h-3.5" /> Menu Updates ({products.length})
               </button>
             )}
+            {canViewFulfillment && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('fulfillment')}
+                className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 transition-colors ${
+                  activeTab === 'fulfillment'
+                    ? 'bg-white text-sky-700 shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Bike className="w-3.5 h-3.5" /> Delivery &amp; Takeaway
+              </button>
+            )}
             {canViewRoles && (
               <button
                 type="button"
@@ -401,6 +424,16 @@ export function AdminPanelView({
               branches={branches}
               onRefreshSession={() => onRefreshSession?.()}
               onOpenFullPermissionCenter={() => onNavigate('permissions')}
+            />
+          )}
+
+          {activeTab === 'fulfillment' && canViewFulfillment && onSaveFulfillmentSettings && (
+            <AdminFulfillmentSettings
+              restaurantId={restaurant.restaurantId}
+              currency={restaurant.currency}
+              branches={branches}
+              settings={fulfillmentSettings || DEFAULT_FULFILLMENT_SETTINGS}
+              onSaveSettings={onSaveFulfillmentSettings}
             />
           )}
 

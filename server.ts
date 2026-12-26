@@ -123,8 +123,18 @@ import {
   matchCustomerMenuQuery,
   validateOrderForAnomalies,
 } from './src/lib/restaurantIntelligence.ts';
+import {
+  DEFAULT_FULFILLMENT_SETTINGS,
+  buildFulfillmentAnalyticsReport,
+  buildPickupQrPayload,
+  calculateDeliveryQuote,
+  generatePickupPin,
+  getEffectiveBranchFulfillment,
+} from './src/lib/fulfillment.ts';
 import type {
   AdvancedState,
+  Branch,
+  FulfillmentSettings,
   MenuProduct,
   OrderRecord,
 } from './src/types.ts';
@@ -440,6 +450,49 @@ const liveOrderSchema = z.object({
   rejectedAt: z.string().max(48).optional(),
   itemStatuses: z.record(z.string(), z.enum(['pending', 'preparing', 'ready', 'cancelled'])).optional(),
   itemStations: z.record(z.string(), z.enum(['grill', 'fry', 'main', 'beverage', 'dessert'])).optional(),
+  // Delivery & Takeaway / Pickup fulfillment metadata
+  deliveryStatus: z.enum([
+    'pending_preparation',
+    'preparing',
+    'ready_for_pickup',
+    'assigned',
+    'picked_up',
+    'out_for_delivery',
+    'delivered',
+    'failed',
+    'returned_cancelled',
+  ]).optional(),
+  assignedDriver: z.string().max(80).optional(),
+  deliveryAddress: z.string().max(320).optional(),
+  deliveryLandmark: z.string().max(160).optional(),
+  deliveryLat: z.number().min(-90).max(90).optional(),
+  deliveryLng: z.number().min(-180).max(180).optional(),
+  deliveryDistanceKm: z.number().min(0).max(500).optional(),
+  deliveryInstructions: z.string().max(300).optional(),
+  deliveryCharge: z.number().min(0).max(50_000).optional(),
+  deliveryFeeWaived: z.boolean().optional(),
+  deliveryDriverPhone: z.string().max(32).optional(),
+  actualHandoverAtMs: z.number().optional(),
+  pickedUpAtMs: z.number().optional(),
+  deliveredAtMs: z.number().optional(),
+  deliveryFailureReason: z.string().max(240).optional(),
+  takeawayStatus: z.enum([
+    'new',
+    'accepted',
+    'preparing',
+    'ready_for_pickup',
+    'picked_up',
+    'completed',
+    'cancelled',
+  ]).optional(),
+  pickupType: z.enum(['asap', 'scheduled']).optional(),
+  pickupSlot: z.string().max(64).optional(),
+  pickupInstructions: z.string().max(300).optional(),
+  pickupPin: z.string().max(12).optional(),
+  pickupQrPayload: z.string().max(400).optional(),
+  pickupVerifiedAt: z.string().max(48).optional(),
+  pickupVerifiedBy: z.string().max(80).optional(),
+  paymentGatewaySelected: z.string().max(40).optional(),
   statusHistory: z.array(statusHistoryEntrySchema).min(1).max(60),
   createdAtMs: z.number(),
 });
@@ -468,10 +521,36 @@ const liveOrderPatchSchema = z.object({
   assignedStaffName: z.string().max(80).optional(),
   deliveryStatus: z.string().max(40).optional(),
   assignedDriver: z.string().max(80).optional(),
+  deliveryAddress: z.string().max(320).optional(),
+  deliveryLandmark: z.string().max(160).optional(),
+  deliveryLat: z.number().min(-90).max(90).optional(),
+  deliveryLng: z.number().min(-180).max(180).optional(),
+  deliveryDistanceKm: z.number().min(0).max(500).optional(),
+  deliveryInstructions: z.string().max(300).optional(),
+  deliveryCharge: z.number().min(0).max(50_000).optional(),
+  deliveryFeeWaived: z.boolean().optional(),
+  deliveryDriverPhone: z.string().max(32).optional(),
   actualHandoverAtMs: z.number().optional(),
   pickedUpAtMs: z.number().optional(),
   deliveredAtMs: z.number().optional(),
   deliveryFailureReason: z.string().max(240).optional(),
+  takeawayStatus: z.enum([
+    'new',
+    'accepted',
+    'preparing',
+    'ready_for_pickup',
+    'picked_up',
+    'completed',
+    'cancelled',
+  ]).optional(),
+  pickupType: z.enum(['asap', 'scheduled']).optional(),
+  pickupSlot: z.string().max(64).optional(),
+  pickupInstructions: z.string().max(300).optional(),
+  pickupPin: z.string().max(12).optional(),
+  pickupQrPayload: z.string().max(400).optional(),
+  pickupVerifiedAt: z.string().max(48).optional(),
+  pickupVerifiedBy: z.string().max(80).optional(),
+  paymentGatewaySelected: z.string().max(40).optional(),
   delayEscalated: z.boolean().optional(),
   cookingNotes: z.string().max(300).optional(),
   servedAtMs: z.number().optional(),
@@ -728,6 +807,152 @@ app.get('/api/orders/live', (req, res) => {
   res.json({ orders: filtered });
 });
 
+const paymentMethodKeyEnum = z.enum([
+  'cash',
+  'card',
+  'online',
+  'cod',
+  'cop',
+  'upi',
+  'apple_pay',
+  'mada',
+  'stc_pay',
+  'tap',
+  'hyperpay',
+  'paytabs',
+  'tabby',
+  'tamara',
+]);
+
+const branchFulfillmentOverrideSchema = z.object({
+  deliveryEnabled: z.boolean().optional(),
+  takeawayEnabled: z.boolean().optional(),
+  deliveryCharge: z.number().min(0).max(50_000).optional(),
+  freeDeliveryThreshold: z.number().min(0).max(500_000).optional(),
+  deliveryRadiusKm: z.number().min(0.5).max(150).optional(),
+  minDeliveryOrderAmount: z.number().min(0).max(500_000).optional(),
+  estimatedDeliveryMinutes: z.number().int().min(5).max(240).optional(),
+  pickupPrepMinutes: z.number().int().min(5).max(180).optional(),
+  lat: z.number().min(-90).max(90).optional(),
+  lng: z.number().min(-180).max(180).optional(),
+});
+
+const fulfillmentSettingsSchema = z.object({
+  restaurantId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+  deliveryEnabled: z.boolean(),
+  takeawayEnabled: z.boolean(),
+  deliveryCharge: z.number().min(0).max(50_000),
+  freeDeliveryThreshold: z.number().min(0).max(500_000),
+  deliveryRadiusKm: z.number().min(0.5).max(150),
+  minDeliveryOrderAmount: z.number().min(0).max(500_000),
+  estimatedDeliveryMinutes: z.number().int().min(5).max(240),
+  pickupPrepMinutes: z.number().int().min(5).max(180),
+  pickupTimeSlots: z.array(z.string().min(1).max(64)).min(1).max(48),
+  paymentMethods: z.record(paymentMethodKeyEnum, z.boolean()),
+  branchOverrides: z.record(z.string().max(128), branchFulfillmentOverrideSchema).default({}),
+});
+
+function getTenantFulfillmentSettings(restaurantId: string): FulfillmentSettings {
+  const stored = getLocalDoc<Partial<FulfillmentSettings>>('fulfillmentSettings', restaurantId);
+  return {
+    ...DEFAULT_FULFILLMENT_SETTINGS,
+    ...(stored || {}),
+    paymentMethods: {
+      ...DEFAULT_FULFILLMENT_SETTINGS.paymentMethods,
+      ...(stored?.paymentMethods || {}),
+    },
+    branchOverrides: {
+      ...DEFAULT_FULFILLMENT_SETTINGS.branchOverrides,
+      ...(stored?.branchOverrides || {}),
+    },
+    pickupTimeSlots:
+      Array.isArray(stored?.pickupTimeSlots) && stored.pickupTimeSlots.length > 0
+        ? stored.pickupTimeSlots
+        : DEFAULT_FULFILLMENT_SETTINGS.pickupTimeSlots,
+  };
+}
+
+function getTenantBranch(restaurantId: string, branchId?: string): Branch | undefined {
+  const branches = listLocalDocs<Branch>('branches').filter((b) => b.restaurantId === restaurantId);
+  if (branchId) {
+    return branches.find((b) => b.id === branchId) ?? branches[0];
+  }
+  return branches[0];
+}
+
+app.get('/api/fulfillment/settings', (req, res) => {
+  const restaurantId = typeof req.query.restaurantId === 'string' ? req.query.restaurantId.trim() : '';
+  if (!restaurantId || !/^[a-zA-Z0-9_-]+$/.test(restaurantId)) {
+    res.status(400).json({ error: 'Valid restaurantId query parameter is required.' });
+    return;
+  }
+  res.json({ settings: getTenantFulfillmentSettings(restaurantId) });
+});
+
+app.put('/api/fulfillment/settings', requireRbac('settings', 'edit'), (req, res) => {
+  const session = getAuthenticatedRbac(req);
+  const parsed = fulfillmentSettingsSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid fulfillment settings payload.' });
+    return;
+  }
+  const { restaurantId, ...rest } = parsed.data;
+  if (session && !canAccessRestaurant(session, restaurantId)) {
+    res.status(403).json({ error: 'Access denied for this restaurant.' });
+    return;
+  }
+  const nextSettings: FulfillmentSettings = {
+    ...DEFAULT_FULFILLMENT_SETTINGS,
+    ...rest,
+    paymentMethods: {
+      ...DEFAULT_FULFILLMENT_SETTINGS.paymentMethods,
+      ...rest.paymentMethods,
+    },
+    branchOverrides: rest.branchOverrides ?? {},
+  };
+  upsertLocalDoc('fulfillmentSettings', restaurantId, {
+    id: restaurantId,
+    restaurantId,
+    ...nextSettings,
+    updatedAt: new Date().toISOString(),
+  });
+  if (isPostgresConfigured()) {
+    void upsertPgDoc('fulfillmentSettings', restaurantId, {
+      id: restaurantId,
+      restaurantId,
+      ...nextSettings,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+  res.json({ settings: nextSettings });
+});
+
+const deliveryQuoteSchema = z.object({
+  restaurantId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+  branchId: z.string().min(1).max(128).optional(),
+  subtotal: z.number().min(0).max(1_000_000),
+  customerLat: z.number().min(-90).max(90).optional(),
+  customerLng: z.number().min(-180).max(180).optional(),
+});
+
+app.post('/api/fulfillment/delivery-quote', (req, res) => {
+  const parsed = deliveryQuoteSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid delivery quote payload.' });
+    return;
+  }
+  const settings = getTenantFulfillmentSettings(parsed.data.restaurantId);
+  const branch = getTenantBranch(parsed.data.restaurantId, parsed.data.branchId);
+  const quote = calculateDeliveryQuote({
+    settings,
+    branch,
+    subtotal: parsed.data.subtotal,
+    customerLat: parsed.data.customerLat,
+    customerLng: parsed.data.customerLng,
+  });
+  res.json({ quote, branchId: branch?.id });
+});
+
 app.post('/api/orders/live', async (req, res) => {
   const parsed = liveOrderSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -735,20 +960,112 @@ app.post('/api/orders/live', async (req, res) => {
     return;
   }
   const nowIso = new Date().toISOString();
+  const effectiveOrderType = parsed.data.orderType ?? 'dine_in';
   const isQrOrKiosk = parsed.data.source === 'qr' || parsed.data.source === 'kiosk';
-  // Enforce waiter-mediated QR flow on the backend: QR/kiosk orders ALWAYS enter as waiting_for_waiter
-  // and can never bypass the waiter straight to the kitchen.
+  // Enforce waiter-mediated QR flow ONLY for Dine-In QR/kiosk orders.
+  // Delivery and Takeaway orders bypass the waiter queue and go directly to POS & KDS.
+  const isDineInQrOrKiosk = effectiveOrderType === 'dine_in' && isQrOrKiosk;
+  const settings = getTenantFulfillmentSettings(parsed.data.restaurantId);
+  const branch = getTenantBranch(parsed.data.restaurantId, parsed.data.branchId);
+  const effectiveBranchConfig = getEffectiveBranchFulfillment(settings, branch?.id, branch);
+
+  let serverDeliveryCharge = 0;
+  let serverDeliveryFeeWaived = false;
+  let serverDeliveryDistanceKm = parsed.data.deliveryDistanceKm;
+  let serverEtaMinutes = parsed.data.estimatedPrepMinutes;
+  let serverTotalAmount = parsed.data.totalAmount;
+
+  if (effectiveOrderType === 'delivery') {
+    if (!parsed.data.deliveryAddress || parsed.data.deliveryAddress.trim().length < 5) {
+      res.status(400).json({ error: 'A valid delivery address is required for Delivery orders.' });
+      return;
+    }
+    const quote = calculateDeliveryQuote({
+      settings,
+      branch,
+      subtotal: parsed.data.subtotal,
+      customerLat: parsed.data.deliveryLat,
+      customerLng: parsed.data.deliveryLng,
+    });
+    if (!quote.deliverable) {
+      res.status(400).json({
+        error: quote.reason || 'Delivery is currently unavailable for this order.',
+        quote,
+      });
+      return;
+    }
+    serverDeliveryCharge = quote.deliveryCharge;
+    serverDeliveryFeeWaived = quote.freeDeliveryWaived;
+    serverDeliveryDistanceKm = quote.distanceKm ?? serverDeliveryDistanceKm;
+    serverEtaMinutes = quote.estimatedDeliveryMinutes;
+    const discounts = (parsed.data.discountAmount ?? 0) + (parsed.data.loyaltyDiscountAmount ?? 0);
+    const recomputed = Math.max(
+      0,
+      Math.round((parsed.data.subtotal - discounts + parsed.data.taxAmount + serverDeliveryCharge) * 100) / 100,
+    );
+    serverTotalAmount = recomputed;
+  } else if (effectiveOrderType === 'takeaway') {
+    if (!effectiveBranchConfig.takeawayEnabled) {
+      res.status(400).json({ error: 'Takeaway / Pickup is currently disabled for this branch.' });
+      return;
+    }
+    serverEtaMinutes = serverEtaMinutes ?? effectiveBranchConfig.pickupPrepMinutes;
+  }
+
+  const isTakeaway = effectiveOrderType === 'takeaway';
+  const isDelivery = effectiveOrderType === 'delivery';
+  const serverPickupPin = isTakeaway ? generatePickupPin() : undefined;
+  const serverPickupQrPayload =
+    isTakeaway && serverPickupPin
+      ? buildPickupQrPayload(parsed.data.id, parsed.data.orderNumber, serverPickupPin)
+      : undefined;
+
+  const isOnlineAutoConfirmed =
+    (isTakeaway || isDelivery) &&
+    parsed.data.paymentStatus === 'paid' &&
+    parsed.data.paymentGatewaySelected !== 'cod' &&
+    parsed.data.paymentGatewaySelected !== 'cop';
+
+  const initialStatus = isDineInQrOrKiosk
+    ? 'waiting_for_waiter'
+    : isTakeaway || isDelivery
+      ? isOnlineAutoConfirmed
+        ? 'accepted'
+        : 'new'
+      : parsed.data.status;
+
   const order: LiveOrderPayload = {
     ...parsed.data,
-    status: isQrOrKiosk ? 'waiting_for_waiter' : parsed.data.status,
-    kitchenTicketId: isQrOrKiosk ? undefined : parsed.data.kitchenTicketId,
-    forwardedToKitchenAt: isQrOrKiosk ? undefined : parsed.data.forwardedToKitchenAt,
-    forwardedByWaiterId: isQrOrKiosk ? undefined : parsed.data.forwardedByWaiterId,
-    forwardedByWaiterName: isQrOrKiosk ? undefined : parsed.data.forwardedByWaiterName,
-    supplierStatus: parsed.data.supplierStatus ?? (isQrOrKiosk ? 'pending' : 'received'),
-    supplierNotifiedAt: isQrOrKiosk ? undefined : parsed.data.supplierNotifiedAt ?? nowIso,
+    orderType: effectiveOrderType,
+    branchId: parsed.data.branchId || branch?.id,
+    status: initialStatus,
+    deliveryCharge: isDelivery ? serverDeliveryCharge : 0,
+    deliveryFeeWaived: isDelivery ? serverDeliveryFeeWaived : false,
+    deliveryDistanceKm: isDelivery ? serverDeliveryDistanceKm : undefined,
+    deliveryStatus: isDelivery ? parsed.data.deliveryStatus ?? 'pending_preparation' : undefined,
+    takeawayStatus: isTakeaway ? (isOnlineAutoConfirmed ? 'accepted' : 'new') : undefined,
+    pickupType: isTakeaway ? parsed.data.pickupType ?? 'asap' : undefined,
+    pickupSlot: isTakeaway ? parsed.data.pickupSlot : undefined,
+    pickupInstructions: isTakeaway ? parsed.data.pickupInstructions : undefined,
+    pickupPin: serverPickupPin,
+    pickupQrPayload: serverPickupQrPayload,
+    estimatedPrepMinutes: serverEtaMinutes,
+    totalAmount: serverTotalAmount,
+    kitchenTicketId: isDineInQrOrKiosk
+      ? undefined
+      : parsed.data.kitchenTicketId ||
+        (isDelivery || isTakeaway
+          ? `KOT-${parsed.data.orderNumber.replace(/[^A-Z0-9]/gi, '').slice(-4)}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`
+          : undefined),
+    forwardedToKitchenAt: isDineInQrOrKiosk
+      ? undefined
+      : parsed.data.forwardedToKitchenAt || (isDelivery || isTakeaway ? nowIso : undefined),
+    forwardedByWaiterId: isDineInQrOrKiosk ? undefined : parsed.data.forwardedByWaiterId,
+    forwardedByWaiterName: isDineInQrOrKiosk ? undefined : parsed.data.forwardedByWaiterName,
+    supplierStatus: parsed.data.supplierStatus ?? (isDineInQrOrKiosk ? 'pending' : 'received'),
+    supplierNotifiedAt: isDineInQrOrKiosk ? undefined : parsed.data.supplierNotifiedAt ?? nowIso,
     waiterNotifiedAt: parsed.data.waiterNotifiedAt ?? nowIso,
-    statusHistory: isQrOrKiosk
+    statusHistory: isDineInQrOrKiosk
       ? [
           {
             status: 'waiting_for_waiter',
@@ -757,7 +1074,19 @@ app.post('/api/orders/live', async (req, res) => {
             userId: parsed.data.customerId,
           },
         ]
-      : parsed.data.statusHistory,
+      : [
+          ...parsed.data.statusHistory,
+          ...(isOnlineAutoConfirmed
+            ? [
+                {
+                  status: 'accepted' as const,
+                  at: nowIso,
+                  by: `Auto-confirmed (${isTakeaway ? 'Takeaway' : 'Delivery'} Online Payment)`,
+                  userId: parsed.data.customerId,
+                },
+              ]
+            : []),
+        ],
   };
   const existing = liveOrdersByRestaurant.get(order.restaurantId) ?? [];
   const alreadyExists = existing.some((o) => o.id === order.id);
@@ -779,12 +1108,17 @@ app.post('/api/orders/live', async (req, res) => {
         restaurantId: order.restaurantId,
         orderId: order.id,
         orderNumber: order.orderNumber,
+        orderType: order.orderType,
         customerName: order.customerName,
         customerPhone: order.customerPhone,
         customerCountryCode: order.customerCountryCode,
         customerWhatsapp: order.customerWhatsapp,
         whatsappUpdatesConsent: order.whatsappUpdatesConsent,
         totalAmount: order.totalAmount,
+        estimatedPrepMinutes: order.estimatedPrepMinutes,
+        pickupPin: order.pickupPin,
+        pickupSlot: order.pickupSlot,
+        driverName: order.assignedDriver,
         eventKey: 'order_confirmed',
       }).catch((err) => console.warn('[whatsapp] Order confirmed send error:', err));
     }
@@ -793,7 +1127,7 @@ app.post('/api/orders/live', async (req, res) => {
   }
   broadcastOrderEvent(order.restaurantId, 'order:created', order);
   if (!alreadyExists) {
-    if (isQrOrKiosk) {
+    if (isDineInQrOrKiosk) {
       // Alert ONLY the waiter dashboard — never kitchen staff prior to forwarding
       pushAndBroadcastNotification({
         restaurantId: order.restaurantId,
@@ -807,6 +1141,12 @@ app.post('/api/orders/live', async (req, res) => {
         dedupeKey: `ORDER_CREATED:waiter:${order.id}`,
       });
     } else {
+      const typeLabel =
+        order.orderType === 'delivery'
+          ? 'DELIVERY'
+          : order.orderType === 'takeaway'
+            ? 'TAKEAWAY'
+            : `Table ${order.tableNumber}`;
       pushAndBroadcastNotification({
         restaurantId: order.restaurantId,
         eventType: 'ORDER_CREATED',
@@ -814,10 +1154,26 @@ app.post('/api/orders/live', async (req, res) => {
         orderId: order.id,
         orderNumber: order.orderNumber,
         tableNumber: order.tableNumber,
-        title: `New Order ${order.orderNumber}`,
-        message: `Table ${order.tableNumber}: ${order.items.map((i) => `${i.name} × ${i.quantity}`).join(', ')}`,
+        title: `New ${order.orderType === 'delivery' ? 'Delivery' : order.orderType === 'takeaway' ? 'Takeaway' : 'Order'} ${order.orderNumber}`,
+        message: `${typeLabel}: ${order.items.map((i) => `${i.name} × ${i.quantity}`).join(', ')}`,
         dedupeKey: `ORDER_CREATED:${order.id}`,
       });
+      if (order.orderType === 'delivery' || order.orderType === 'takeaway') {
+        pushAndBroadcastNotification({
+          restaurantId: order.restaurantId,
+          eventType: 'ORDER_CREATED',
+          targetRole: 'admin',
+          orderId: order.id,
+          orderNumber: order.orderNumber,
+          tableNumber: order.tableNumber,
+          title: `New ${order.orderType === 'delivery' ? 'Delivery' : 'Takeaway'} Order ${order.orderNumber}`,
+          message:
+            order.orderType === 'delivery'
+              ? `${order.customerName} · ${order.deliveryAddress || 'Delivery address'}`
+              : `${order.customerName} · ${order.pickupSlot || 'ASAP Pickup'}`,
+          dedupeKey: `ORDER_CREATED:admin:${order.id}`,
+        });
+      }
     }
   }
   res.status(201).json({ order, ...(consentToken ? { consentToken } : {}) });
@@ -835,6 +1191,7 @@ function isTransitionAllowedForSession(
 
   const isWaiterRole = roleKeys.some((k) => /waiter|server|floor/.test(k));
   const isKitchenRole = roleKeys.some((k) => /kitchen|chef|cook/.test(k));
+  const isCashierRole = roleKeys.some((k) => /cashier|counter|pos/.test(k));
 
   if (nextStatus === 'accepted_by_waiter' || nextStatus === 'sent_to_kitchen' || nextStatus === 'collected_by_waiter' || nextStatus === 'served') {
     const permOk =
@@ -845,12 +1202,23 @@ function isTransitionAllowedForSession(
       requiredLabel: 'waiter_dashboard:edit',
     };
   }
+  if (nextStatus === 'handed_over' || nextStatus === 'completed') {
+    const permOk =
+      checkPermission(session, 'order_management', 'edit') ||
+      checkPermission(session, 'payments', 'create') ||
+      checkPermission(session, 'waiter_dashboard', 'edit');
+    return {
+      allowed: isCashierRole || isWaiterRole || permOk,
+      requiredLabel: 'order_management:edit',
+    };
+  }
   if (nextStatus === 'accepted_by_kitchen' || nextStatus === 'accepted' || nextStatus === 'preparing' || nextStatus === 'on_hold' || nextStatus === 'partially_ready' || nextStatus === 'ready') {
     const permOk =
       checkPermission(session, 'kitchen_display', 'edit') ||
-      checkPermission(session, 'kitchen_display', 'approve');
+      checkPermission(session, 'kitchen_display', 'approve') ||
+      checkPermission(session, 'order_management', 'edit');
     return {
-      allowed: isKitchenRole || permOk,
+      allowed: isKitchenRole || isCashierRole || permOk,
       requiredLabel: 'kitchen_display:edit',
     };
   }
@@ -867,7 +1235,8 @@ function isTransitionAllowedForSession(
     allowed:
       checkPermission(session, 'order_management', 'edit') ||
       checkPermission(session, 'waiter_dashboard', 'edit') ||
-      checkPermission(session, 'kitchen_display', 'edit'),
+      checkPermission(session, 'kitchen_display', 'edit') ||
+      isCashierRole,
     requiredLabel: 'order_management:edit',
   };
 }
@@ -902,6 +1271,8 @@ function routeOrderTransitionNotifications(
       dedupeKey: `ORDER_ACCEPTED:kitchen:${updated.id}`,
     });
   } else if (updated.status === 'ready' && prevStatus !== 'ready') {
+    const isTakeaway = updated.orderType === 'takeaway';
+    const isDelivery = updated.orderType === 'delivery';
     pushAndBroadcastNotification({
       restaurantId,
       eventType: 'FOOD_READY',
@@ -909,19 +1280,27 @@ function routeOrderTransitionNotifications(
       orderId: updated.id,
       orderNumber: updated.orderNumber,
       tableNumber: updated.tableNumber,
-      title: 'Your Food Is Ready!',
-      message: `Order ${updated.orderNumber} for Table ${updated.tableNumber} is ready. Your waiter is collecting it now!`,
+      title: isTakeaway ? 'Ready for Pickup!' : isDelivery ? 'Packed & Ready for Dispatch!' : 'Your Food Is Ready!',
+      message: isTakeaway
+        ? `Order ${updated.orderNumber} is ready at the pickup counter${updated.pickupPin ? ` (PIN: ${updated.pickupPin})` : ''}.`
+        : isDelivery
+          ? `Order ${updated.orderNumber} is packed and awaiting a delivery rider.`
+          : `Order ${updated.orderNumber} for Table ${updated.tableNumber} is ready. Your waiter is collecting it now!`,
       dedupeKey: `FOOD_READY:customer:${updated.id}`,
     });
     pushAndBroadcastNotification({
       restaurantId,
       eventType: 'FOOD_READY',
-      targetRole: 'waiter',
+      targetRole: isTakeaway || isDelivery ? 'admin' : 'waiter',
       orderId: updated.id,
       orderNumber: updated.orderNumber,
       tableNumber: updated.tableNumber,
-      title: 'Food Ready – Collect Now!',
-      message: `Order ${updated.orderNumber} (${updated.kitchenTicketId || 'KOT'}) at Table ${updated.tableNumber} is ready at the kitchen pass.`,
+      title: isTakeaway ? `Takeaway Ready (${updated.orderNumber})` : isDelivery ? `Delivery Ready (${updated.orderNumber})` : 'Food Ready – Collect Now!',
+      message: isTakeaway
+        ? `Order ${updated.orderNumber} is ready for customer pickup (PIN ${updated.pickupPin || 'N/A'}).`
+        : isDelivery
+          ? `Order ${updated.orderNumber} is ready to assign a rider.`
+          : `Order ${updated.orderNumber} (${updated.kitchenTicketId || 'KOT'}) at Table ${updated.tableNumber} is ready at the kitchen pass.`,
       dedupeKey: `FOOD_READY:waiter:${updated.id}`,
     });
   } else if (updated.status === 'collected_by_waiter' && prevStatus !== 'collected_by_waiter') {
@@ -1215,6 +1594,8 @@ app.patch('/api/orders/live/:orderId', (req, res) => {
   const existingIdx = list.findIndex((o) => o.id === orderId);
   const existingOrder = existingIdx >= 0 ? list[existingIdx] : fallbackOrder;
   const prevStatus = existingOrder?.status;
+  const prevDeliveryStatus = existingOrder?.deliveryStatus;
+  const prevTakeawayStatus = existingOrder?.takeawayStatus;
   const prevPaymentStatus = existingOrder?.paymentStatus;
   const prevEta = existingOrder?.estimatedPrepMinutes;
 
@@ -1284,6 +1665,7 @@ app.patch('/api/orders/live/:orderId', (req, res) => {
         restaurantId: updated.restaurantId,
         orderId: updated.id,
         orderNumber: updated.orderNumber,
+        orderType: updated.orderType,
         customerName: updated.customerName,
         customerPhone: updated.customerPhone,
         customerCountryCode: updated.customerCountryCode,
@@ -1292,10 +1674,27 @@ app.patch('/api/orders/live/:orderId', (req, res) => {
         totalAmount: updated.totalAmount,
         estimatedPrepMinutes: updated.estimatedPrepMinutes,
         waiterName: updated.assignedWaiterName,
+        driverName: updated.assignedDriver,
+        pickupPin: updated.pickupPin,
+        pickupSlot: updated.pickupSlot,
       };
       const tasks: Promise<void>[] = [];
-      if (ev && updated.status !== prevStatus) {
+      if (updated.orderType === 'takeaway' && updated.status === 'ready' && prevStatus !== 'ready') {
+        tasks.push(dispatchOrderLifecycleWhatsapp({ ...baseParams, eventKey: 'takeaway_ready_for_pickup' }));
+      } else if (ev && updated.status !== prevStatus) {
         tasks.push(dispatchOrderLifecycleWhatsapp({ ...baseParams, eventKey: ev }));
+      }
+      if (updated.deliveryStatus === 'out_for_delivery' && prevDeliveryStatus !== 'out_for_delivery') {
+        tasks.push(dispatchOrderLifecycleWhatsapp({ ...baseParams, eventKey: 'delivery_out_for_delivery' }));
+      }
+      if (updated.deliveryStatus === 'delivered' && prevDeliveryStatus !== 'delivered') {
+        tasks.push(dispatchOrderLifecycleWhatsapp({ ...baseParams, eventKey: 'delivery_delivered' }));
+      }
+      if (updated.takeawayStatus === 'ready_for_pickup' && prevTakeawayStatus !== 'ready_for_pickup' && updated.status !== 'ready') {
+        tasks.push(dispatchOrderLifecycleWhatsapp({ ...baseParams, eventKey: 'takeaway_ready_for_pickup' }));
+      }
+      if (updated.takeawayStatus === 'picked_up' && prevTakeawayStatus !== 'picked_up') {
+        tasks.push(dispatchOrderLifecycleWhatsapp({ ...baseParams, eventKey: 'takeaway_picked_up' }));
       }
       if (updated.paymentStatus === 'paid' && prevPaymentStatus !== 'paid') {
         tasks.push(dispatchOrderLifecycleWhatsapp({ ...baseParams, eventKey: 'payment_confirmed' }));
@@ -1314,6 +1713,143 @@ app.patch('/api/orders/live/:orderId', (req, res) => {
   routeOrderTransitionNotifications(restaurantId, prevStatus, updated);
 
   res.json({ order: updated });
+});
+
+const verifyPickupSchema = z.object({
+  restaurantId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+  pin: z.string().trim().regex(/^\d{6}$/, 'Pickup PIN must be a 6-digit number.'),
+  markCompleted: z.boolean().optional(),
+});
+
+app.post('/api/orders/live/:orderId/verify-pickup', (req, res) => {
+  const orderId = req.params.orderId.trim();
+  if (!orderId || !/^[a-zA-Z0-9_-]+$/.test(orderId)) {
+    res.status(400).json({ error: 'Invalid orderId.' });
+    return;
+  }
+  const authHeader = req.headers.authorization;
+  if (!authHeader?.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Authentication required to verify takeaway pickup.' });
+    return;
+  }
+  const uid = verifyRbacToken(authHeader.slice(7).trim());
+  const session = uid ? resolveEffectiveSession(uid) : null;
+  if (!session || !session.user.active) {
+    res.status(401).json({ error: 'Invalid or deactivated user session.' });
+    return;
+  }
+  const parsed = verifyPickupSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Valid restaurantId and 6-digit pickup PIN are required.' });
+    return;
+  }
+  if (!canAccessRestaurant(session, parsed.data.restaurantId)) {
+    res.status(403).json({ error: 'Access denied for this restaurant.' });
+    return;
+  }
+  const roleKeys = session.roles.map((r) => `${r.id} ${r.name}`.toLowerCase());
+  const allowed =
+    session.isSuperAdmin ||
+    roleKeys.some((k) => /(admin|owner|manager|cashier|counter|pos|waiter)/.test(k)) ||
+    checkPermission(session, 'order_management', 'edit') ||
+    checkPermission(session, 'payments', 'create');
+  if (!allowed) {
+    res.status(403).json({ error: 'Permission denied to verify pickup PIN.' });
+    return;
+  }
+
+  const list = liveOrdersByRestaurant.get(parsed.data.restaurantId) ?? [];
+  const idx = list.findIndex((o) => o.id === orderId);
+  if (idx < 0) {
+    res.status(404).json({ error: 'Order not found.' });
+    return;
+  }
+  const current = list[idx];
+  if (current.orderType !== 'takeaway') {
+    res.status(400).json({ error: 'Pickup PIN verification is only for Takeaway orders.' });
+    return;
+  }
+  if (!current.pickupPin || current.pickupPin.length !== 6) {
+    res.status(400).json({ error: 'This order does not have a pickup PIN configured.' });
+    return;
+  }
+  const expectedBuf = Buffer.from(current.pickupPin, 'utf8');
+  const providedBuf = Buffer.from(parsed.data.pin, 'utf8');
+  if (expectedBuf.length !== providedBuf.length || !crypto.timingSafeEqual(expectedBuf, providedBuf)) {
+    res.status(400).json({ error: 'Incorrect pickup PIN. Please verify the customer QR or 6-digit code.' });
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  const actorName = session.user.name || session.user.email || 'Cashier';
+  const nextStatus = parsed.data.markCompleted ? 'completed' : 'handed_over';
+  const nextTakeawayStatus = parsed.data.markCompleted ? 'completed' : 'picked_up';
+  const updated: LiveOrderPayload = {
+    ...current,
+    status: nextStatus,
+    takeawayStatus: nextTakeawayStatus,
+    pickupVerifiedAt: nowIso,
+    pickupVerifiedBy: actorName,
+    actualHandoverAtMs: nowMs,
+    pickedUpAtMs: nowMs,
+    completedAtMs: parsed.data.markCompleted ? nowMs : current.completedAtMs,
+    statusHistory: [
+      ...current.statusHistory,
+      {
+        status: nextStatus,
+        at: nowIso,
+        by: `Pickup PIN verified by ${actorName}`,
+        userId: session.user.id,
+      },
+    ],
+  };
+  const next = [...list];
+  next[idx] = updated;
+  liveOrdersByRestaurant.set(parsed.data.restaurantId, next);
+  upsertLocalDoc('orders', updated.id, updated);
+  if (isPostgresConfigured()) {
+    void upsertPgDoc('orders', updated.id, updated);
+    void syncOrderToPostgres(updated);
+  }
+  broadcastOrderEvent(parsed.data.restaurantId, 'order:updated', updated);
+  void dispatchOrderLifecycleWhatsapp({
+    restaurantId: updated.restaurantId,
+    orderId: updated.id,
+    orderNumber: updated.orderNumber,
+    orderType: 'takeaway',
+    customerName: updated.customerName,
+    customerPhone: updated.customerPhone,
+    customerCountryCode: updated.customerCountryCode,
+    customerWhatsapp: updated.customerWhatsapp,
+    whatsappUpdatesConsent: updated.whatsappUpdatesConsent,
+    totalAmount: updated.totalAmount,
+    pickupPin: updated.pickupPin,
+    pickupSlot: updated.pickupSlot,
+    eventKey: 'takeaway_picked_up',
+  }).catch((err) => console.warn('[whatsapp] Pickup completed send error:', err));
+
+  res.json({ order: updated, verified: true });
+});
+
+app.get('/api/reports/fulfillment', (req, res) => {
+  const session = getAuthenticatedRbac(req);
+  if (!session || !session.user.active) {
+    res.status(401).json({ error: 'Authentication required to access fulfillment reports.' });
+    return;
+  }
+  const restaurantId = typeof req.query.restaurantId === 'string' ? req.query.restaurantId.trim() : '';
+  if (!restaurantId || !/^[a-zA-Z0-9_-]+$/.test(restaurantId)) {
+    res.status(400).json({ error: 'Valid restaurantId query parameter is required.' });
+    return;
+  }
+  if (!canAccessRestaurant(session, restaurantId)) {
+    res.status(403).json({ error: 'Access denied for this restaurant.' });
+    return;
+  }
+  const orders = (liveOrdersByRestaurant.get(restaurantId) ?? []) as OrderRecord[];
+  const branches = listLocalDocs<Branch>('branches').filter((b) => b.restaurantId === restaurantId);
+  res.json({ report: buildFulfillmentAnalyticsReport(orders, branches) });
 });
 
 app.get('/api/orders/stream', (req, res) => {
@@ -2256,7 +2792,24 @@ const splitSettleSchema = z.object({
     .array(
       z.object({
         payerName: z.string().min(1).max(60),
-        method: z.enum(['upi', 'card', 'cash', 'wallet', 'loyalty']),
+        method: z.enum([
+          'upi',
+          'card',
+          'cash',
+          'wallet',
+          'loyalty',
+          'online',
+          'cod',
+          'cop',
+          'apple_pay',
+          'mada',
+          'stc_pay',
+          'tap',
+          'hyperpay',
+          'paytabs',
+          'tabby',
+          'tamara',
+        ]),
         amount: z.number().positive().max(1_300_000),
       }),
     )
@@ -4360,6 +4913,25 @@ async function startServer() {
             const patched = transformed.code.replace(
               'transport.connect(createHMRHandler(handleMessage));',
               '/* HMR WebSocket disabled when middlewareMode runs without an attached WS server */',
+            );
+            res
+              .status(200)
+              .setHeader('Content-Type', 'application/javascript; charset=utf-8')
+              .setHeader('Cache-Control', 'no-cache')
+              .send(patched);
+            return;
+          }
+        } catch {
+          // Fall through to default Vite middleware on unexpected transform failure
+        }
+      }
+      if (hmrDisabled && req.path === '/@vite-plugin-pwa/pwa-entry-point-loaded' && viteInstance) {
+        try {
+          const transformed = await viteInstance.transformRequest(req.path);
+          if (transformed?.code) {
+            const patched = transformed.code.replace(
+              /import\.meta\.hot\.send\(\s*['"]vite-pwa-plugin:dev-ready['"]\s*\);?/,
+              '/* skipped when HMR WebSocket is disabled */',
             );
             res
               .status(200)
