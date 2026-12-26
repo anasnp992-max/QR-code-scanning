@@ -611,8 +611,11 @@ async function ensurePgReady() {
       })
       .catch((err) => {
         pgSchemaReadyPromise = null;
-        pgRetryAfterMs = Date.now() + 30_000;
-        console.warn('[crmStore] PostgreSQL unavailable, using SQLite fallback:', err instanceof Error ? err.message : err);
+        const msg = err instanceof Error ? err.message : String(err);
+        const causeMsg = err instanceof Error && err.cause instanceof Error ? err.cause.message : '';
+        const isDnsError = /ENOTFOUND|EAI_AGAIN|ECONNREFUSED/i.test(`${msg} ${causeMsg}`);
+        pgRetryAfterMs = Date.now() + (isDnsError ? 5 * 60_000 : 30_000);
+        console.warn('[crmStore] PostgreSQL unavailable, using SQLite fallback:', causeMsg || msg);
         return false;
       });
   }

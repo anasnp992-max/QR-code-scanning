@@ -1,8 +1,10 @@
 import { and, desc, eq } from 'drizzle-orm';
 import {
+  getPostgresConfigIssue,
   getPostgresDb,
   getPostgresPool,
   isPostgresConfigured,
+  isSupabaseUrl,
 } from '../src/db/index.ts';
 import {
   kvCollections,
@@ -16,26 +18,53 @@ export interface PostgresStatus {
   configured: boolean;
   connected: boolean;
   engine: 'postgresql' | 'sqlite_fallback';
+  provider?: 'supabase' | 'postgresql';
+  message?: string;
+}
+
+let pgUnavailableUntilMs = 0;
+
+function recordPgFailure(context: string, err: unknown): void {
+  const msg = err instanceof Error ? err.message : String(err);
+  const isDnsError = /ENOTFOUND|EAI_AGAIN|ECONNREFUSED/i.test(msg);
+  const cooldownMs = isDnsError ? 5 * 60_000 : 30_000;
+  const shouldLog = Date.now() >= pgUnavailableUntilMs;
+  pgUnavailableUntilMs = Date.now() + cooldownMs;
+  if (shouldLog) {
+    console.warn(`[postgres] ${context} unavailable (${msg}); using SQLite fallback.`);
+  }
 }
 
 export async function getPostgresStatus(): Promise<PostgresStatus> {
-  if (!isPostgresConfigured()) {
-    return { configured: false, connected: false, engine: 'sqlite_fallback' };
+  const issue = getPostgresConfigIssue();
+  if (issue) {
+    return {
+      configured: false,
+      connected: false,
+      engine: 'sqlite_fallback',
+      ...(process.env.DATABASE_URL?.trim() ? { message: issue } : {}),
+    };
   }
+  const provider: 'supabase' | 'postgresql' = isSupabaseUrl() ? 'supabase' : 'postgresql';
   const pool = getPostgresPool();
   if (!pool) {
     return { configured: false, connected: false, engine: 'sqlite_fallback' };
   }
   try {
     await pool.query('SELECT 1');
-    return { configured: true, connected: true, engine: 'postgresql' };
+    pgUnavailableUntilMs = 0;
+    return { configured: true, connected: true, engine: 'postgresql', provider };
   } catch (err) {
-    console.error('[postgres] Health check failed:', err);
-    return { configured: true, connected: false, engine: 'postgresql' };
+    recordPgFailure('Health check', err);
+    return { configured: true, connected: false, engine: 'sqlite_fallback', provider };
   }
 }
 
 export async function ensurePostgresSchema(): Promise<{ ok: boolean }> {
+  const issue = getPostgresConfigIssue();
+  if (issue) {
+    throw new Error(issue);
+  }
   const pool = getPostgresPool();
   if (!pool) {
     throw new Error('PostgreSQL database is not configured.');
@@ -374,9 +403,10 @@ export async function ensurePostgresSchema(): Promise<{ ok: boolean }> {
       CREATE UNIQUE INDEX IF NOT EXISTS uq_pg_css_token_hash
         ON customer_self_service_tokens (token_hash);
     `);
+    pgUnavailableUntilMs = 0;
     return { ok: true };
   } catch (err) {
-    console.error('[postgres] Schema initialization failed:', err);
+    recordPgFailure('Schema initialization', err);
     throw new Error('Failed to initialize PostgreSQL schema.', { cause: err });
   }
 }
@@ -386,6 +416,7 @@ export async function upsertPgDoc(
   docId: string,
   payload: unknown,
 ): Promise<boolean> {
+  if (Date.now() < pgUnavailableUntilMs) return false;
   const db = getPostgresDb();
   if (!db) return false;
   const now = Date.now();
@@ -399,12 +430,13 @@ export async function upsertPgDoc(
       });
     return true;
   } catch (err) {
-    console.error(`[postgres] upsertPgDoc(${collection}/${docId}) failed:`, err);
+    recordPgFailure(`upsertPgDoc(${collection}/${docId})`, err);
     return false;
   }
 }
 
 export async function deletePgDoc(collection: string, docId: string): Promise<boolean> {
+  if (Date.now() < pgUnavailableUntilMs) return false;
   const db = getPostgresDb();
   if (!db) return false;
   try {
@@ -413,12 +445,13 @@ export async function deletePgDoc(collection: string, docId: string): Promise<bo
       .where(and(eq(kvCollections.collection, collection), eq(kvCollections.docId, docId)));
     return true;
   } catch (err) {
-    console.error(`[postgres] deletePgDoc(${collection}/${docId}) failed:`, err);
+    recordPgFailure(`deletePgDoc(${collection}/${docId})`, err);
     return false;
   }
 }
 
 export async function listPgDocs<T = Record<string, unknown>>(collection: string): Promise<T[]> {
+  if (Date.now() < pgUnavailableUntilMs) return [];
   const db = getPostgresDb();
   if (!db) return [];
   try {
@@ -430,12 +463,13 @@ export async function listPgDocs<T = Record<string, unknown>>(collection: string
       .limit(5000);
     return rows.map((r) => r.payloadJson as T);
   } catch (err) {
-    console.error(`[postgres] listPgDocs(${collection}) failed:`, err);
+    recordPgFailure(`listPgDocs(${collection})`, err);
     return [];
   }
 }
 
 export async function upsertPgRbacState(key: string, payload: unknown): Promise<boolean> {
+  if (Date.now() < pgUnavailableUntilMs) return false;
   const db = getPostgresDb();
   if (!db) return false;
   try {
@@ -448,7 +482,7 @@ export async function upsertPgRbacState(key: string, payload: unknown): Promise<
       });
     return true;
   } catch (err) {
-    console.error(`[postgres] upsertPgRbacState(${key}) failed:`, err);
+    recordPgFailure(`upsertPgRbacState(${key})`, err);
     return false;
   }
 }
@@ -476,6 +510,7 @@ export async function syncOrderToPostgres(order: {
   items: unknown[];
   createdAtMs: number;
 }): Promise<boolean> {
+  if (Date.now() < pgUnavailableUntilMs) return false;
   const db = getPostgresDb();
   if (!db) return false;
   const now = Date.now();
@@ -518,7 +553,7 @@ export async function syncOrderToPostgres(order: {
       });
     return true;
   } catch (err) {
-    console.error('[postgres] syncOrderToPostgres failed:', err);
+    recordPgFailure('syncOrderToPostgres', err);
     return false;
   }
 }
