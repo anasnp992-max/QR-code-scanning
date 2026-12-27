@@ -5,15 +5,24 @@ import {
   Copy,
   Download,
   ExternalLink,
+  Layers,
   Link2,
   Merge,
   Plus,
   Printer,
   QrCode,
+  Receipt,
   X,
 } from 'lucide-react';
-import type { Branch, OrderRecord, Restaurant, RestaurantTable, TableStatus } from '../types.ts';
-import { TABLE_STATUS_META } from '../lib/format.ts';
+import type {
+  Branch,
+  OrderRecord,
+  Restaurant,
+  RestaurantTable,
+  TableSession,
+  TableStatus,
+} from '../types.ts';
+import { formatMoney, ORDER_STATUS_META, TABLE_STATUS_META } from '../lib/format.ts';
 import {
   buildTableQrUrl,
   downloadAllQrsPdf,
@@ -27,6 +36,16 @@ interface TablesQrViewProps {
   activeBranchId?: string;
   tables: RestaurantTable[];
   orders: OrderRecord[];
+  tableSessions?: TableSession[];
+  onOpenTableSession?: (params: {
+    tableId: string;
+    tableNumber: string;
+    branchId?: string;
+    guestName?: string;
+    guestCount?: number;
+  }) => Promise<TableSession | null>;
+  onCloseTableSession?: (sessionId: string, force?: boolean, reason?: string) => Promise<TableSession | null>;
+  onOpenSettlementForSession?: (sessionId?: string) => void;
   onCreateTable: (data: {
     tableNumber: string;
     label: string;
@@ -46,6 +65,10 @@ export function TablesQrView({
   activeBranchId = 'all',
   tables,
   orders,
+  tableSessions = [],
+  onOpenTableSession,
+  onCloseTableSession,
+  onOpenSettlementForSession,
   onCreateTable,
   onUpdateTable,
   onMergeTables,
@@ -69,6 +92,8 @@ export function TablesQrView({
   const [busyPdf, setBusyPdf] = useState(false);
   const [feedback, setFeedback] = useState('');
   const [copiedUrl, setCopiedUrl] = useState(false);
+  const [sessionModalId, setSessionModalId] = useState<string | null>(null);
+  const [sessionBusy, setSessionBusy] = useState(false);
   const [publicOrigin, setPublicOrigin] = useState(() => {
     try {
       return localStorage.getItem('dineflow_qr_origin') || window.location.origin;
@@ -248,6 +273,11 @@ export function TablesQrView({
           const tableOrder = activeOrders.find(
             (o) => o.tableId === table.id || o.id === table.activeOrderId,
           );
+          const tableSession = tableSessions.find(
+            (s) =>
+              (s.tableId === table.id || s.id === table.activeSessionId) &&
+              (s.status === 'open' || s.status === 'billing'),
+          );
           const bLabel = branchLabel(table.branchId);
 
           return (
@@ -257,11 +287,16 @@ export function TablesQrView({
             >
               <div className="flex items-start justify-between gap-2">
                 <div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
                     <span className="text-lg font-bold font-mono text-slate-900">
                       {table.tableNumber}
                     </span>
                     <span className={`text-xs font-semibold ${meta.textClass}`}>{meta.label}</span>
+                    {tableSession && (
+                      <span className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-bold font-mono bg-orange-100 text-orange-800 border border-orange-200">
+                        {tableSession.roundCount}R
+                      </span>
+                    )}
                   </div>
                   <p className="text-xs text-slate-600 mt-0.5">
                     {table.label} · {table.section} · {table.capacity} seats
@@ -283,6 +318,37 @@ export function TablesQrView({
                   <QrCode className="w-4 h-4" />
                 </button>
               </div>
+
+              {tableSession && (
+                <div className="bg-white/90 border border-slate-200 rounded-lg px-2.5 py-2 space-y-1 text-xs">
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="font-mono font-bold text-slate-900">{tableSession.sessionCode}</span>
+                    <span
+                      className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                        tableSession.status === 'billing'
+                          ? 'bg-amber-100 text-amber-800'
+                          : tableSession.paymentStatus === 'partial'
+                            ? 'bg-sky-100 text-sky-800'
+                            : 'bg-emerald-100 text-emerald-800'
+                      }`}
+                    >
+                      {tableSession.status === 'billing'
+                        ? 'Bill Requested'
+                        : tableSession.paymentStatus === 'partial'
+                          ? 'Partial Paid'
+                          : `${tableSession.roundCount} Rounds`}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between font-mono text-[11px] tabular-nums">
+                    <span className="text-slate-500">
+                      Bill {formatMoney(tableSession.totalAmount, restaurant.currency)}
+                    </span>
+                    <span className="font-bold text-orange-700">
+                      Due {formatMoney(tableSession.remainingBalance, restaurant.currency)}
+                    </span>
+                  </div>
+                </div>
+              )}
 
               <div className="text-xs text-slate-600 border-t border-slate-200/70 pt-2.5 flex items-center justify-between">
                 <span>
@@ -325,6 +391,42 @@ export function TablesQrView({
                   <option value="occupied">Occupied</option>
                   <option value="reserved">Reserved</option>
                 </select>
+                {tableSession ? (
+                  <button
+                    type="button"
+                    onClick={() => setSessionModalId(tableSession.id)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold bg-orange-600 text-white rounded-lg hover:bg-orange-700 whitespace-nowrap"
+                  >
+                    <Receipt className="w-3 h-3" /> Running Bill
+                  </button>
+                ) : onOpenTableSession ? (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      setSessionBusy(true);
+                      try {
+                        const created = await onOpenTableSession({
+                          tableId: table.id,
+                          tableNumber: table.tableNumber,
+                          branchId: table.branchId,
+                          guestName: `Table ${table.tableNumber} Guest`,
+                          guestCount: table.capacity,
+                        });
+                        if (created) {
+                          setFeedback(`Opened Session ${created.sessionCode} on Table ${table.tableNumber}.`);
+                        }
+                      } catch (err) {
+                        setFeedback(err instanceof Error ? err.message : 'Unable to open table session.');
+                      } finally {
+                        setSessionBusy(false);
+                      }
+                    }}
+                    disabled={sessionBusy}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold bg-white border border-slate-300 text-slate-800 rounded-lg hover:bg-slate-50 whitespace-nowrap"
+                  >
+                    <Layers className="w-3 h-3 text-orange-600" /> Open Session
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   onClick={() => onOpenCustomerForTable(table)}
@@ -597,6 +699,146 @@ export function TablesQrView({
           </div>
         </div>
       )}
+
+      {/* Table Session Running Bill Modal */}
+      {sessionModalId && (() => {
+        const activeSess = tableSessions.find((s) => s.id === sessionModalId);
+        if (!activeSess) return null;
+        const rounds = activeSess.rounds || [];
+        const txList = activeSess.transactions || [];
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-sm flex items-center justify-center p-4">
+            <div className="bg-white rounded-2xl border border-slate-200 max-w-lg w-full p-5 space-y-4 max-h-[90vh] overflow-y-auto">
+              <div className="flex items-start justify-between gap-2 border-b border-slate-100 pb-3">
+                <div>
+                  <h2 className="text-base font-bold text-slate-900">
+                    Table {activeSess.tableNumber} · Session {activeSess.sessionCode}
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    {activeSess.guestName} · {activeSess.roundCount} {activeSess.roundCount === 1 ? 'round' : 'rounds'} · Status: {activeSess.status.toUpperCase()}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSessionModalId(null)}
+                  className="p-1 text-slate-400 hover:text-slate-700"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2 text-xs">
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-3">
+                  <p className="text-slate-500">Total Bill</p>
+                  <p className="font-mono font-bold text-slate-900 mt-0.5 tabular-nums">
+                    {formatMoney(activeSess.totalAmount, restaurant.currency)}
+                  </p>
+                </div>
+                <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3">
+                  <p className="text-emerald-700">Paid</p>
+                  <p className="font-mono font-bold text-emerald-900 mt-0.5 tabular-nums">
+                    {formatMoney(activeSess.paidAmount, restaurant.currency)}
+                  </p>
+                </div>
+                <div className="bg-orange-50 border border-orange-200 rounded-xl p-3">
+                  <p className="text-orange-700">Remaining</p>
+                  <p className="font-mono font-bold text-orange-950 mt-0.5 tabular-nums">
+                    {formatMoney(activeSess.remainingBalance, restaurant.currency)}
+                  </p>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <h3 className="text-xs font-bold text-slate-700 uppercase tracking-wide">
+                  Rounds ({rounds.length})
+                </h3>
+                {rounds.length === 0 ? (
+                  <p className="text-xs text-slate-500 bg-slate-50 border border-slate-200 rounded-lg p-3">
+                    No rounds added to this session yet.
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {rounds.map((r) => (
+                      <div key={r.id} className="border border-slate-200 rounded-xl p-3 text-xs space-y-1">
+                        <div className="flex items-center justify-between font-mono font-semibold">
+                          <span>Round {r.roundNumber} · {r.orderNumber}</span>
+                          <span>{formatMoney(r.totalAmount, restaurant.currency)}</span>
+                        </div>
+                        <div className="flex items-center justify-between text-[11px] text-slate-500">
+                          <span>{ORDER_STATUS_META[r.status]?.label || r.status}</span>
+                          <span>{r.items.map((i) => `${i.quantity}× ${i.name}`).join(', ')}</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {txList.length > 0 && (
+                <div className="space-y-1.5">
+                  <h3 className="text-xs font-bold text-slate-700 uppercase tracking-wide">
+                    Partial / Split Payments ({txList.length})
+                  </h3>
+                  <div className="border border-slate-200 rounded-xl divide-y divide-slate-100 text-xs">
+                    {txList.map((tx) => (
+                      <div key={tx.id} className="px-3 py-2 flex items-center justify-between">
+                        <span className="font-mono">{tx.receiptRef} · {tx.method.toUpperCase()} ({tx.payerName})</span>
+                        <span className="font-mono font-bold text-emerald-700">
+                          {formatMoney(tx.amount, restaurant.currency)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex flex-wrap justify-end gap-2 pt-2 border-t border-slate-100">
+                {onOpenSettlementForSession && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const sid = activeSess.id;
+                      setSessionModalId(null);
+                      onOpenSettlementForSession(sid);
+                    }}
+                    className="px-4 py-2 text-xs font-semibold bg-orange-600 text-white rounded-lg hover:bg-orange-700"
+                  >
+                    Settle in POS
+                  </button>
+                )}
+                {onCloseTableSession && (
+                  <button
+                    type="button"
+                    disabled={sessionBusy}
+                    onClick={async () => {
+                      setSessionBusy(true);
+                      try {
+                        const needsForce = activeSess.remainingBalance > 0.01;
+                        await onCloseTableSession(
+                          activeSess.id,
+                          needsForce,
+                          needsForce ? 'Closed by floor manager from table console' : undefined,
+                        );
+                        setFeedback(
+                          `Session ${activeSess.sessionCode} closed & Table ${activeSess.tableNumber} released.`,
+                        );
+                        setSessionModalId(null);
+                      } catch (err) {
+                        setFeedback(err instanceof Error ? err.message : 'Unable to close session.');
+                      } finally {
+                        setSessionBusy(false);
+                      }
+                    }}
+                    className="px-4 py-2 text-xs font-semibold border border-slate-300 bg-white text-slate-800 rounded-lg hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    {activeSess.remainingBalance > 0.01 ? 'Force Close Table' : 'Close Session'}
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

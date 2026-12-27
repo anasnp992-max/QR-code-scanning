@@ -196,6 +196,12 @@ export interface RestaurantTable {
   assignedWaiterName?: string;
   mergedWith?: string;
   activeOrderId?: string;
+  activeSessionId?: string;
+  activeSessionCode?: string;
+  runningTotal?: number;
+  paidTotal?: number;
+  remainingBalance?: number;
+  roundCount?: number;
   updatedAt?: unknown;
 }
 
@@ -359,6 +365,10 @@ export interface OrderRecord {
   loyaltyPointsRedeemed?: number;
   loyaltyDiscountAmount?: number;
   customerNotifiedAt?: string;
+  tableSessionId?: string;
+  sessionCode?: string;
+  roundNumber?: number;
+  roundId?: string;
   statusHistory: OrderStatusEntry[];
   createdAtMs: number;
   createdAt?: unknown;
@@ -376,7 +386,12 @@ export type RealtimeEventType =
   | 'ORDER_SERVED'
   | 'BILL_REQUESTED'
   | 'PAYMENT_COMPLETED'
-  | 'WAITER_CALLED';
+  | 'PARTIAL_PAYMENT_COMPLETED'
+  | 'WAITER_CALLED'
+  | 'SESSION_OPENED'
+  | 'ROUND_ORDERED'
+  | 'ROUND_STATUS_UPDATED'
+  | 'SESSION_CLOSED';
 
 export interface AppNotification {
   id: string;
@@ -719,3 +734,116 @@ export interface AdvancedState {
   automationRules: AutomationRule[];
   automationEvents: AutomationEvent[];
 }
+
+// ---------- Open Table Session, Multi-Round Ordering & Running Bill ----------
+export type TableSessionStatus = 'open' | 'billing' | 'closed' | 'cancelled';
+export type SplitBillMode = 'full' | 'partial' | 'equal_split' | 'by_round' | 'by_items' | 'custom';
+
+export interface TableSessionRound {
+  id: string;
+  sessionId: string;
+  restaurantId: string;
+  branchId: string;
+  orderId: string;
+  orderNumber: string;
+  roundNumber: number;
+  source: OrderRecord['source'];
+  placedBy: string;
+  status: OrderStatus;
+  subtotal: number;
+  taxAmount: number;
+  discountAmount: number;
+  totalAmount: number;
+  paidAmount: number;
+  paymentStatus: PaymentStatus;
+  items: OrderItem[];
+  cookingNotes?: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface PaymentTransaction {
+  id: string;
+  restaurantId: string;
+  branchId: string;
+  sessionId?: string;
+  orderId?: string;
+  roundId?: string;
+  receiptRef: string;
+  payerName: string;
+  method: SettlementLeg['method'];
+  gatewayRef?: string;
+  amount: number;
+  tipAmount: number;
+  discountAmount: number;
+  status: 'verified' | 'refunded' | 'voided';
+  splitMode: SplitBillMode;
+  allocatedRoundIds?: string[];
+  allocatedItems?: { roundId?: string; itemName: string; qty: number; amount: number }[];
+  recordedBy: string;
+  createdAtMs: number;
+}
+
+export interface TableSession {
+  id: string;
+  restaurantId: string;
+  branchId: string;
+  tableId: string;
+  tableNumber: string;
+  sessionCode: string;
+  guestName: string;
+  guestPhone?: string;
+  guestCount: number;
+  status: TableSessionStatus;
+  openedBy: string;
+  openedAtMs: number;
+  closedAtMs?: number;
+  closedBy?: string;
+  autoClosed: boolean;
+  subtotal: number;
+  taxAmount: number;
+  discountAmount: number;
+  tipAmount: number;
+  totalAmount: number;
+  paidAmount: number;
+  remainingBalance: number;
+  paymentStatus: PaymentStatus;
+  roundCount: number;
+  currency: CurrencyCode;
+  notes?: string;
+  updatedAtMs: number;
+  rounds?: TableSessionRound[];
+  transactions?: PaymentTransaction[];
+}
+
+export interface BillingAnalyticsReport {
+  totalSessions: number;
+  openSessions: number;
+  closedSessions: number;
+  autoClosedSessions: number;
+  partialPaymentSessions: number;
+  settledSessions: number;
+  openOutstandingBalance: number;
+  totalBilled: number;
+  totalCollected: number;
+  totalTips: number;
+  totalDiscounts: number;
+  avgSpendPerSession: number;
+  avgRoundsPerSession: number;
+  paymentMethodBreakdown: {
+    method: string;
+    label: string;
+    count: number;
+    amount: number;
+    tipAmount: number;
+  }[];
+  branchBreakdown: {
+    branchId: string;
+    branchName: string;
+    sessions: number;
+    totalBilled: number;
+    totalCollected: number;
+    openBalance: number;
+  }[];
+}
+

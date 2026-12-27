@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Bike, History, KeyRound, Plus, Printer, Search, ShieldCheck, ShoppingBag, X } from 'lucide-react';
+import { Bike, History, KeyRound, Plus, Printer, Receipt, Search, ShieldCheck, ShoppingBag, X } from 'lucide-react';
 import type {
   AuditLogRecord,
   DeliveryStatus,
@@ -8,6 +8,7 @@ import type {
   OrderStatus,
   OrderType,
   Restaurant,
+  TableSession,
 } from '../types.ts';
 import { formatMoney, ORDER_STATUS_META } from '../lib/format.ts';
 import {
@@ -26,10 +27,12 @@ interface OrdersViewProps {
   orders: OrderRecord[];
   products: MenuProduct[];
   auditLogs: AuditLogRecord[];
+  tableSessions?: TableSession[];
   onAdvanceStatus: (orderId: string, nextStatus: OrderStatus, actorName: string) => void;
   onCancelOrder: (orderId: string, reason: string) => void;
   onAddItemToOrder: (orderId: string, product: MenuProduct) => void;
   onPrintKot: (order: OrderRecord) => void;
+  onOpenSettlement?: () => void;
   onUpdateDeliveryStatus?: (orderId: string, nextStatus: DeliveryStatus, assignedDriver?: string, driverPhone?: string) => void;
   onVerifyPickupPin?: (orderId: string, pin: string) => Promise<{ ok: boolean; error?: string }>;
   canEdit?: boolean;
@@ -53,10 +56,12 @@ export function OrdersView({
   orders,
   products,
   auditLogs,
+  tableSessions = [],
   onAdvanceStatus,
   onCancelOrder,
   onAddItemToOrder,
   onPrintKot,
+  onOpenSettlement,
   onUpdateDeliveryStatus,
   onVerifyPickupPin,
   canEdit = true,
@@ -210,6 +215,14 @@ export function OrdersView({
                   const isTerminal = order.status === 'completed' || order.status === 'cancelled';
                   const effType = getEffectiveOrderType(order);
                   const typeMeta = ORDER_TYPE_META[effType];
+                  const linkedSession =
+                    effType === 'dine_in'
+                      ? tableSessions.find(
+                          (s) =>
+                            (order.tableSessionId && s.id === order.tableSessionId) ||
+                            (s.tableId === order.tableId && (s.status === 'open' || s.status === 'billing')),
+                        )
+                      : undefined;
 
                   return (
                     <tr key={order.id} className="hover:bg-slate-50/70 transition-colors">
@@ -226,9 +239,19 @@ export function OrdersView({
                         </div>
                       </td>
                       <td className="py-3 px-3 whitespace-nowrap">
-                        <span className={`inline-block rounded border px-1.5 py-0.5 text-[10px] font-bold ${typeMeta.badgeClass}`}>
-                          {typeMeta.shortLabel}
-                        </span>
+                        <div className="flex items-center gap-1 flex-wrap">
+                          <span className={`inline-block rounded border px-1.5 py-0.5 text-[10px] font-bold ${typeMeta.badgeClass}`}>
+                            {typeMeta.shortLabel}
+                          </span>
+                          {effType === 'dine_in' && (order.roundNumber || linkedSession) && (
+                            <span className="inline-block rounded border border-orange-200 bg-orange-50 px-1.5 py-0.5 text-[10px] font-bold font-mono text-orange-800">
+                              {order.roundNumber ? `R${order.roundNumber}` : 'Sess'}
+                              {order.sessionCode || linkedSession?.sessionCode
+                                ? ` · ${order.sessionCode || linkedSession?.sessionCode}`
+                                : ''}
+                            </span>
+                          )}
+                        </div>
                         <div className="mt-0.5 text-xs font-mono font-bold text-slate-900">
                           {effType === 'dine_in'
                             ? order.tableNumber
@@ -238,6 +261,11 @@ export function OrdersView({
                                 : 'Pickup'
                               : order.assignedDriver || 'Unassigned'}
                         </div>
+                        {linkedSession && (
+                          <div className="text-[10px] font-mono text-orange-700">
+                            Session Due {formatMoney(linkedSession.remainingBalance, restaurant.currency)}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-3 min-w-[200px]">
                         <div className="font-medium text-slate-900 flex items-center gap-1.5 flex-wrap">
@@ -338,6 +366,17 @@ export function OrdersView({
                               className="px-2.5 py-1.5 text-xs font-medium bg-violet-600 text-white rounded-md hover:bg-violet-700 transition-colors"
                             >
                               {statusMeta.nextLabel}
+                            </button>
+                          )}
+                          {effType === 'dine_in' && linkedSession && (linkedSession.status === 'open' || linkedSession.status === 'billing') && onOpenSettlement && (
+                            <button
+                              type="button"
+                              onClick={onOpenSettlement}
+                              className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-semibold border border-orange-300 bg-orange-50 text-orange-800 rounded-md hover:bg-orange-100"
+                              title="Open Running Bill / Split Pay in Settlement"
+                            >
+                              <Receipt className="w-3.5 h-3.5" />
+                              Running Bill
                             </button>
                           )}
                           {!isTerminal && canEdit && (

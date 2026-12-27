@@ -8,12 +8,32 @@ import { z } from 'zod';
 import {
   analyzeCustomerSentiment,
   askRestaurantAssistant,
+  evaluateRestaurantDecision,
   generateFoodRecommendations,
   generateRestaurantInsights,
   generateVoiceOrderParse,
+  runGroundedIntelligence,
+  streamMultiTurnChat,
   synthesizeVoiceReply,
+  transcribeGeneralAudio,
   transcribeVoiceAudio,
 } from './server/gemini.ts';
+import { attachLiveAiWebSockets, broadcastRealtimeWsEvent } from './server/liveWs.ts';
+import {
+  attachOrderAsRound,
+  buildBillingAnalyticsReport,
+  closeTableSessionManual,
+  ensureTableSessionSchema,
+  getActiveSessionForTable,
+  getTableSessionById,
+  listTableSessions,
+  markSessionBillingRequested,
+  openOrGetTableSession,
+  recordSessionPayment,
+  recordStandalonePaymentTransaction,
+  syncOrderIntoTableRound,
+  transferTableSession,
+} from './server/tableSessions.ts';
 import {
   adminSetUserPassword,
   authenticateWithPassword,
@@ -133,10 +153,13 @@ import {
 } from './src/lib/fulfillment.ts';
 import type {
   AdvancedState,
+  AuditLogRecord,
   Branch,
   FulfillmentSettings,
   MenuProduct,
   OrderRecord,
+  Restaurant,
+  RestaurantTable,
 } from './src/types.ts';
 import {
   ALL_BACKUP_MODULES,
@@ -493,6 +516,10 @@ const liveOrderSchema = z.object({
   pickupVerifiedAt: z.string().max(48).optional(),
   pickupVerifiedBy: z.string().max(80).optional(),
   paymentGatewaySelected: z.string().max(40).optional(),
+  tableSessionId: z.string().max(128).optional(),
+  sessionCode: z.string().max(40).optional(),
+  roundNumber: z.number().int().min(1).max(200).optional(),
+  roundId: z.string().max(128).optional(),
   statusHistory: z.array(statusHistoryEntrySchema).min(1).max(60),
   createdAtMs: z.number(),
 });
@@ -601,7 +628,12 @@ const realtimeEventEnum = z.enum([
   'ORDER_SERVED',
   'BILL_REQUESTED',
   'PAYMENT_COMPLETED',
+  'PARTIAL_PAYMENT_COMPLETED',
   'WAITER_CALLED',
+  'SESSION_OPENED',
+  'ROUND_ORDERED',
+  'ROUND_STATUS_UPDATED',
+  'SESSION_CLOSED',
 ]);
 
 const notificationCreateSchema = z.object({
@@ -683,6 +715,7 @@ function broadcastOrderEvent(
   event: 'order:created' | 'order:updated',
   order: LiveOrderPayload,
 ) {
+  broadcastRealtimeWsEvent(restaurantId, event, order);
   const clients = sseClientsByRestaurant.get(restaurantId);
   if (!clients || clients.size === 0) return;
   const frame = `event: ${event}\ndata: ${JSON.stringify(order)}\n\n`;
@@ -702,6 +735,7 @@ function broadcastNotificationEvent(
   event: 'notification' | 'notification:updated',
   notif: ServerNotification,
 ) {
+  broadcastRealtimeWsEvent(restaurantId, event, notif);
   const clients = sseClientsByRestaurant.get(restaurantId);
   if (!clients || clients.size === 0) return;
   const frame = `event: ${event}\ndata: ${JSON.stringify(notif)}\n\n`;
@@ -1090,6 +1124,25 @@ app.post('/api/orders/live', async (req, res) => {
   };
   const existing = liveOrdersByRestaurant.get(order.restaurantId) ?? [];
   const alreadyExists = existing.some((o) => o.id === order.id);
+
+  // Attach Dine-In orders cleanly as a Round on the table's open TableSession
+  let attachedSessionResult: ReturnType<typeof attachOrderAsRound> = null;
+  if (effectiveOrderType === 'dine_in' && order.tableId && order.tableId !== 'kitchen-direct') {
+    const restDoc = getLocalDoc<Restaurant>('restaurants', order.restaurantId);
+    attachedSessionResult = attachOrderAsRound({
+      order: order as unknown as OrderRecord,
+      sessionId: order.tableSessionId,
+      currency: restDoc?.currency || 'AED',
+      placedBy: order.customerName || order.source,
+    });
+    if (attachedSessionResult) {
+      order.tableSessionId = attachedSessionResult.session.id;
+      order.sessionCode = attachedSessionResult.session.sessionCode;
+      order.roundNumber = attachedSessionResult.round.roundNumber;
+      order.roundId = attachedSessionResult.round.id;
+    }
+  }
+
   const next = [order, ...existing.filter((o) => o.id !== order.id)].slice(0, MAX_LIVE_ORDERS_PER_TENANT);
   liveOrdersByRestaurant.set(order.restaurantId, next);
   upsertLocalDoc('orders', order.id, order);
@@ -1126,18 +1179,26 @@ app.post('/api/orders/live', async (req, res) => {
     console.warn('[crm] Order sync error:', err);
   }
   broadcastOrderEvent(order.restaurantId, 'order:created', order);
+  if (attachedSessionResult) {
+    broadcastRealtimeWsEvent(order.restaurantId, 'session:updated', attachedSessionResult.session);
+  }
   if (!alreadyExists) {
+    const roundBadge = attachedSessionResult
+      ? `Round ${attachedSessionResult.round.roundNumber} · ${attachedSessionResult.session.sessionCode}`
+      : '';
     if (isDineInQrOrKiosk) {
       // Alert ONLY the waiter dashboard — never kitchen staff prior to forwarding
       pushAndBroadcastNotification({
         restaurantId: order.restaurantId,
-        eventType: 'ORDER_CREATED',
+        eventType: attachedSessionResult && attachedSessionResult.round.roundNumber > 1 ? 'ROUND_ORDERED' : 'ORDER_CREATED',
         targetRole: 'waiter',
         orderId: order.id,
         orderNumber: order.orderNumber,
         tableNumber: order.tableNumber,
-        title: `New QR Order ${order.orderNumber} (Waiting)`,
-        message: `Table ${order.tableNumber}${order.assignedWaiterName ? ` (${order.assignedWaiterName})` : ''}: ${order.items.map((i) => `${i.quantity}× ${i.name}`).join(', ')}`,
+        title: attachedSessionResult && attachedSessionResult.round.roundNumber > 1
+          ? `Round ${attachedSessionResult.round.roundNumber} Ordered · Table ${order.tableNumber}`
+          : `New QR Order ${order.orderNumber} (Waiting)`,
+        message: `${roundBadge ? `${roundBadge} · ` : ''}Table ${order.tableNumber}${order.assignedWaiterName ? ` (${order.assignedWaiterName})` : ''}: ${order.items.map((i) => `${i.quantity}× ${i.name}`).join(', ')}`,
         dedupeKey: `ORDER_CREATED:waiter:${order.id}`,
       });
     } else {
@@ -1146,15 +1207,17 @@ app.post('/api/orders/live', async (req, res) => {
           ? 'DELIVERY'
           : order.orderType === 'takeaway'
             ? 'TAKEAWAY'
-            : `Table ${order.tableNumber}`;
+            : `Table ${order.tableNumber}${roundBadge ? ` (${roundBadge})` : ''}`;
       pushAndBroadcastNotification({
         restaurantId: order.restaurantId,
-        eventType: 'ORDER_CREATED',
+        eventType: attachedSessionResult && attachedSessionResult.round.roundNumber > 1 ? 'ROUND_ORDERED' : 'ORDER_CREATED',
         targetRole: 'kitchen',
         orderId: order.id,
         orderNumber: order.orderNumber,
         tableNumber: order.tableNumber,
-        title: `New ${order.orderType === 'delivery' ? 'Delivery' : order.orderType === 'takeaway' ? 'Takeaway' : 'Order'} ${order.orderNumber}`,
+        title: attachedSessionResult && attachedSessionResult.round.roundNumber > 1
+          ? `Round ${attachedSessionResult.round.roundNumber} · Table ${order.tableNumber} (${order.orderNumber})`
+          : `New ${order.orderType === 'delivery' ? 'Delivery' : order.orderType === 'takeaway' ? 'Takeaway' : 'Order'} ${order.orderNumber}`,
         message: `${typeLabel}: ${order.items.map((i) => `${i.name} × ${i.quantity}`).join(', ')}`,
         dedupeKey: `ORDER_CREATED:${order.id}`,
       });
@@ -1176,7 +1239,11 @@ app.post('/api/orders/live', async (req, res) => {
       }
     }
   }
-  res.status(201).json({ order, ...(consentToken ? { consentToken } : {}) });
+  res.status(201).json({
+    order,
+    ...(attachedSessionResult ? { session: attachedSessionResult.session, round: attachedSessionResult.round } : {}),
+    ...(consentToken ? { consentToken } : {}),
+  });
 });
 
 // Shared RBAC transition role validator for waiter-mediated QR ordering
@@ -1512,10 +1579,14 @@ function executeOrderTransition(req: Request, res: Response, forcedNextStatus?: 
       return undefined;
     })
     .catch((err) => console.warn('[crm] Order transition sync error:', err));
+  const syncedSess = syncOrderIntoTableRound(updated as unknown as OrderRecord);
+  if (syncedSess) {
+    broadcastRealtimeWsEvent(restaurantId, 'session:updated', syncedSess);
+  }
   broadcastOrderEvent(restaurantId, 'order:updated', updated);
   routeOrderTransitionNotifications(restaurantId, current.status, updated);
 
-  res.json({ order: updated });
+  res.json({ order: updated, ...(syncedSess ? { session: syncedSess } : {}) });
 }
 
 app.post('/api/orders/live/:orderId/transition', (req, res) => {
@@ -1709,10 +1780,14 @@ app.patch('/api/orders/live/:orderId', (req, res) => {
       return tasks.length > 0 ? Promise.all(tasks) : undefined;
     })
     .catch((err) => console.warn('[crm] Order patch sync error:', err));
+  const syncedSess = syncOrderIntoTableRound(updated as unknown as OrderRecord);
+  if (syncedSess) {
+    broadcastRealtimeWsEvent(restaurantId, 'session:updated', syncedSess);
+  }
   broadcastOrderEvent(restaurantId, 'order:updated', updated);
   routeOrderTransitionNotifications(restaurantId, prevStatus, updated);
 
-  res.json({ order: updated });
+  res.json({ order: updated, ...(syncedSess ? { session: syncedSess } : {}) });
 });
 
 const verifyPickupSchema = z.object({
@@ -2172,6 +2247,188 @@ app.post('/api/ai/sentiment', async (req, res) => {
     res.json(result);
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'AI sentiment analysis unavailable.';
+    res.status(502).json({ error: msg });
+  }
+});
+
+// ---------- Gemini Decisions API, Search/Maps Grounding, Multi-Turn Chat & Audio Transcribe ----------
+const decisionSchema = z.object({
+  preset: z.enum(['review_triage', 'order_priority', 'custom']),
+  inputText: z.string().min(2).max(4000),
+  customQuestions: z
+    .array(
+      z.union([
+        z.object({
+          key: z.string().min(1).max(64),
+          type: z.literal('noul'),
+          instructions: z.string().min(3).max(400),
+          criteria: z
+            .object({
+              true_description: z.string().max(240).optional(),
+              false_description: z.string().max(240).optional(),
+            })
+            .optional(),
+        }),
+        z.object({
+          key: z.string().min(1).max(64),
+          type: z.literal('choice'),
+          instructions: z.string().min(3).max(400),
+          criteria: z.record(z.string(), z.string().max(240)),
+        }),
+        z.object({
+          key: z.string().min(1).max(64),
+          type: z.literal('score'),
+          instructions: z.string().min(3).max(400),
+          criteria: z.array(z.string().min(1).max(240)).min(2).max(10),
+        }),
+      ]),
+    )
+    .max(12)
+    .optional(),
+});
+
+app.post('/api/ai/decision', async (req, res) => {
+  const clientIp = req.ip || 'unknown';
+  if (!checkAiRateLimit(`decision:${clientIp}`, 25)) {
+    res.status(429).json({ error: 'Rate limit exceeded. Please wait a moment and try again.' });
+    return;
+  }
+  const parsed = decisionSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid decision evaluation payload.' });
+    return;
+  }
+  const safeInput = sanitizePromptInput(parsed.data.inputText, 4000);
+  try {
+    const result = await evaluateRestaurantDecision({
+      preset: parsed.data.preset,
+      inputText: safeInput.clean,
+      customQuestions: parsed.data.customQuestions,
+    });
+    res.json(result);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Decisions API call failed.';
+    res.status(502).json({ error: msg });
+  }
+});
+
+const groundedQuerySchema = z.object({
+  mode: z.enum(['search', 'maps']),
+  query: z.string().min(2).max(600),
+  latitude: z.number().min(-90).max(90).optional(),
+  longitude: z.number().min(-180).max(180).optional(),
+  restaurantContext: z.string().max(400).optional(),
+});
+
+app.post('/api/ai/grounded-query', async (req, res) => {
+  const clientIp = req.ip || 'unknown';
+  if (!checkAiRateLimit(`grounded:${clientIp}`, 20)) {
+    res.status(429).json({ error: 'Rate limit exceeded. Please wait a moment and try again.' });
+    return;
+  }
+  const parsed = groundedQuerySchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid Search/Maps query payload.' });
+    return;
+  }
+  const safeQuery = sanitizePromptInput(parsed.data.query, 600);
+  try {
+    const result = await runGroundedIntelligence({
+      mode: parsed.data.mode,
+      query: safeQuery.clean,
+      latitude: parsed.data.latitude,
+      longitude: parsed.data.longitude,
+      restaurantContext: parsed.data.restaurantContext,
+    });
+    res.json(result);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Grounded intelligence query failed.';
+    res.status(502).json({ error: msg });
+  }
+});
+
+const multiTurnChatSchema = z.object({
+  sessionId: z.string().max(120).optional(),
+  model: z.enum(['gemini-helium', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite']).default('gemini-helium'),
+  thinkingLevel: z.enum(['minimal', 'low', 'medium', 'high', 'xhigh']).optional(),
+  message: z.string().min(1).max(3000),
+  persona: z.string().max(240).optional(),
+  restaurantContext: z.string().max(2000).optional(),
+});
+
+app.post('/api/ai/chat', async (req, res) => {
+  const clientIp = req.ip || 'unknown';
+  if (!checkAiRateLimit(`chat:${clientIp}`, 35)) {
+    res.status(429).json({ error: 'Rate limit exceeded. Please wait a moment and try again.' });
+    return;
+  }
+  const parsed = multiTurnChatSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid chat message payload.' });
+    return;
+  }
+  const sessionCtx = resolveOptionalAiSession(req);
+  const ownerKey = sessionCtx.authenticated ? `user:${sessionCtx.userId}` : `ip:${clientIp}`;
+  const safeMsg = sanitizePromptInput(parsed.data.message, 3000);
+  const sysParts = [
+    parsed.data.persona ||
+      'You are DineFlow Restaurant AI Copilot. Give concise, practical, accurate hospitality and restaurant operations guidance using Markdown where helpful.',
+    parsed.data.restaurantContext ? `Workspace Context: ${parsed.data.restaurantContext}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+
+  const writeSse = (event: string, data: Record<string, unknown>) => {
+    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+
+  try {
+    const out = await streamMultiTurnChat({
+      sessionId: parsed.data.sessionId,
+      ownerKey,
+      model: parsed.data.model,
+      thinkingLevel: parsed.data.thinkingLevel,
+      message: safeMsg.clean,
+      systemInstruction: sysParts,
+      onDelta: (text) => writeSse('delta', { text }),
+    });
+    writeSse('done', { sessionId: out.sessionId, modelUsed: out.modelUsed });
+    res.end();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Chat stream failed.';
+    writeSse('error', { error: msg });
+    res.end();
+  }
+});
+
+const transcribeFileSchema = z.object({
+  audioBase64: z.string().min(32).max(6_500_000),
+  mimeType: z.string().min(3).max(80).default('audio/webm'),
+  languageHint: z.string().max(60).optional(),
+  includeActionSummary: z.boolean().optional(),
+});
+
+app.post('/api/ai/transcribe-file', async (req, res) => {
+  const clientIp = req.ip || 'unknown';
+  if (!checkAiRateLimit(`transcribe:${clientIp}`, 15)) {
+    res.status(429).json({ error: 'Rate limit exceeded. Please wait a moment and try again.' });
+    return;
+  }
+  const parsed = transcribeFileSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid audio file payload (max ~4.8MB).' });
+    return;
+  }
+  try {
+    const result = await transcribeGeneralAudio(parsed.data);
+    res.json(result);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Audio transcription failed.';
     res.status(502).json({ error: msg });
   }
 });
@@ -2779,11 +3036,25 @@ app.post('/api/group-cart/clear', (req, res) => {
   res.json({ items: [], members: getActiveGroupMembers(key) });
 });
 
-// ---------- Server-Validated Split / Partial / Multi-Method Settlement & Reconciliation ----------
 const splitSettleSchema = z.object({
   restaurantId: z.string().min(1).max(128),
   orderId: z.string().min(1).max(128),
   orderNumber: z.string().min(1).max(32),
+  sessionId: z.string().max(128).optional(),
+  splitMode: z.enum(['full', 'partial', 'equal_split', 'by_round', 'by_items', 'custom']).optional(),
+  allocatedRoundIds: z.array(z.string().max(128)).max(50).optional(),
+  allocatedItems: z
+    .array(
+      z.object({
+        roundId: z.string().max(128).optional(),
+        itemName: z.string().max(120),
+        qty: z.number().int().min(1).max(99),
+        amount: z.number().min(0).max(1_300_000),
+      }),
+    )
+    .max(100)
+    .optional(),
+  idempotencyKey: z.string().max(128).optional(),
   billTotal: z.number().positive().max(1_300_000),
   tipAmount: z.number().min(0).max(200_000).default(0),
   loyaltyDiscount: z.number().min(0).max(200_000).default(0),
@@ -2852,7 +3123,97 @@ app.post('/api/payments/split-settle', (req, res) => {
     res.status(403).json({ error: 'Access denied: missing permission payments:create.' });
     return;
   }
-  const { billTotal, tipAmount, loyaltyDiscount, legs } = parsed.data;
+  const {
+    restaurantId,
+    orderId,
+    sessionId: explicitSessionId,
+    splitMode,
+    allocatedRoundIds,
+    allocatedItems,
+    idempotencyKey,
+    billTotal,
+    tipAmount,
+    loyaltyDiscount,
+    legs,
+  } = parsed.data;
+
+  const actorName = session.user.name || session.user.email || 'Cashier';
+  const liveList = liveOrdersByRestaurant.get(restaurantId) ?? [];
+  const linkedOrder = liveList.find((o) => o.id === orderId) || getLocalDoc<LiveOrderPayload>('orders', orderId);
+  const resolvedSessionId = explicitSessionId || linkedOrder?.tableSessionId;
+
+  if (resolvedSessionId) {
+    try {
+      const result = recordSessionPayment({
+        restaurantId,
+        sessionId: resolvedSessionId,
+        legs,
+        splitMode: splitMode || (legs.length > 1 ? 'equal_split' : 'custom'),
+        tipAmount,
+        discountAmount: loyaltyDiscount,
+        allocatedRoundIds,
+        allocatedItems,
+        recordedBy: actorName,
+        idempotencyKey,
+      });
+
+      // Keep in-memory liveOrdersByRestaurant synced with any updated order statuses/payments
+      if (result.updatedOrders.length > 0) {
+        const curList = liveOrdersByRestaurant.get(restaurantId) ?? [];
+        const updMap = new Map(result.updatedOrders.map((u) => [u.id, u as unknown as LiveOrderPayload]));
+        const nextList = curList.map((o) => updMap.get(o.id) || o);
+        liveOrdersByRestaurant.set(restaurantId, nextList);
+        result.updatedOrders.forEach((u) => broadcastOrderEvent(restaurantId, 'order:updated', u as unknown as LiveOrderPayload));
+      }
+
+      broadcastRealtimeWsEvent(restaurantId, 'session:updated', result.session);
+      if (result.autoClosed && result.releasedTableId) {
+        const tbl = getLocalDoc<RestaurantTable>('tables', result.releasedTableId);
+        if (tbl) broadcastRealtimeWsEvent(restaurantId, 'table:updated', tbl);
+        const aud: AuditLogRecord = {
+          id: `aud-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+          restaurantId,
+          actorUid: session.user.id,
+          actorRole: session.roles[0]?.name || 'cashier',
+          action: 'session.auto_closed',
+          entityType: 'table_session',
+          entityId: result.session.id,
+          summary: `Session ${result.session.sessionCode} (Table ${result.session.tableNumber}) auto-closed after full settlement (${result.receiptRef}). Table marked available.`,
+          createdAtMs: Date.now(),
+        };
+        upsertLocalDoc('auditLogs', aud.id, aud);
+        pushAndBroadcastNotification({
+          restaurantId,
+          eventType: 'SESSION_CLOSED',
+          targetRole: 'all',
+          tableNumber: result.session.tableNumber,
+          title: `Table ${result.session.tableNumber} Settled & Closed`,
+          message: `Session ${result.session.sessionCode} paid in full (${result.receiptRef}) and table released automatically.`,
+          dedupeKey: `SESSION_CLOSED:${result.session.id}:${result.receiptRef}`,
+        });
+      }
+
+      const collected = Math.round(legs.reduce((s, l) => s + l.amount, 0) * 100) / 100;
+      res.status(201).json({
+        receiptRef: result.receiptRef,
+        dueAmount: result.session.totalAmount,
+        collected,
+        remainingBalance: result.session.remainingBalance,
+        overpaidAmount: 0,
+        settlementStatus: result.session.remainingBalance <= 0.01 ? 'settled' : 'partial',
+        reconciled: result.session.remainingBalance <= 0.01,
+        settledAt: new Date().toISOString(),
+        session: result.session,
+        transactions: result.transactions,
+        autoClosed: result.autoClosed,
+      });
+      return;
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to settle session.' });
+      return;
+    }
+  }
+
   const dueAmount = Math.max(0, Math.round((billTotal - loyaltyDiscount + tipAmount) * 100) / 100);
   const collected = Math.round(legs.reduce((s, l) => s + l.amount, 0) * 100) / 100;
   const remainingBalance = Math.max(0, Math.round((dueAmount - collected) * 100) / 100);
@@ -2860,6 +3221,18 @@ app.post('/api/payments/split-settle', (req, res) => {
   const settlementStatus = remainingBalance === 0 ? 'settled' : collected > 0 ? 'partial' : 'unpaid';
   const reconciled = remainingBalance === 0 && overpaidAmount === 0;
   const receiptRef = `STL-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+
+  recordStandalonePaymentTransaction({
+    restaurantId,
+    branchId: linkedOrder?.branchId,
+    orderId,
+    receiptRef,
+    legs,
+    tipAmount,
+    discountAmount: loyaltyDiscount,
+    splitMode: splitMode || (legs.length > 1 ? 'equal_split' : 'full'),
+    recordedBy: actorName,
+  });
 
   res.status(201).json({
     receiptRef,
@@ -2871,6 +3244,391 @@ app.post('/api/payments/split-settle', (req, res) => {
     reconciled,
     settledAt: new Date().toISOString(),
   });
+});
+
+// ---------- Open Table Sessions, Multi-Round Running Bills & Split Payment API ----------
+ensureTableSessionSchema();
+
+app.get('/api/table-sessions', (req, res) => {
+  const restaurantId = typeof req.query.restaurantId === 'string' ? req.query.restaurantId.trim() : '';
+  if (!restaurantId || !/^[a-zA-Z0-9_-]+$/.test(restaurantId)) {
+    res.status(400).json({ error: 'Valid restaurantId query parameter is required.' });
+    return;
+  }
+  const branchId = typeof req.query.branchId === 'string' ? req.query.branchId.trim() : undefined;
+  const status = typeof req.query.status === 'string' ? req.query.status.trim() : undefined;
+  const tableId = typeof req.query.tableId === 'string' ? req.query.tableId.trim() : undefined;
+
+  const session = getAuthenticatedRbac(req);
+  if (session && !canAccessRestaurant(session, restaurantId)) {
+    res.status(403).json({ error: 'Access denied for this restaurant.' });
+    return;
+  }
+
+  const sessions = listTableSessions({ restaurantId, branchId, status, tableId });
+  res.json({ sessions });
+});
+
+app.get('/api/table-sessions/active-for-table', (req, res) => {
+  const restaurantId = typeof req.query.restaurantId === 'string' ? req.query.restaurantId.trim() : '';
+  const tableId = typeof req.query.tableId === 'string' ? req.query.tableId.trim() : '';
+  if (!restaurantId || !tableId) {
+    res.status(400).json({ error: 'restaurantId and tableId are required.' });
+    return;
+  }
+  const session = getActiveSessionForTable(restaurantId, tableId);
+  res.json({ session });
+});
+
+app.get('/api/table-sessions/:id', (req, res) => {
+  const sessionId = req.params.id.trim();
+  const restaurantId = typeof req.query.restaurantId === 'string' ? req.query.restaurantId.trim() : undefined;
+  const found = getTableSessionById(sessionId, restaurantId);
+  if (!found) {
+    res.status(404).json({ error: 'Table session not found.' });
+    return;
+  }
+  res.json({ session: found });
+});
+
+const openSessionSchema = z.object({
+  restaurantId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+  branchId: z.string().max(128).optional(),
+  tableId: z.string().min(1).max(128),
+  tableNumber: z.string().min(1).max(24),
+  guestName: z.string().max(80).optional(),
+  guestPhone: z.string().max(32).optional(),
+  guestCount: z.number().int().min(1).max(30).optional(),
+  notes: z.string().max(240).optional(),
+});
+
+app.post('/api/table-sessions/open', (req, res) => {
+  const parsed = openSessionSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid table session open payload.' });
+    return;
+  }
+  const authSession = getAuthenticatedRbac(req);
+  if (authSession && !canAccessRestaurant(authSession, parsed.data.restaurantId)) {
+    res.status(403).json({ error: 'Access denied for this restaurant.' });
+    return;
+  }
+  const restDoc = getLocalDoc<Restaurant>('restaurants', parsed.data.restaurantId);
+  const { session: tblSession, created } = openOrGetTableSession({
+    ...parsed.data,
+    openedBy: authSession?.user.name || authSession?.user.email || parsed.data.guestName || 'guest',
+    currency: restDoc?.currency || 'AED',
+  });
+  if (created) {
+    broadcastRealtimeWsEvent(parsed.data.restaurantId, 'session:updated', tblSession);
+    const tblDoc = getLocalDoc<RestaurantTable>('tables', tblSession.tableId);
+    if (tblDoc) broadcastRealtimeWsEvent(parsed.data.restaurantId, 'table:updated', tblDoc);
+    pushAndBroadcastNotification({
+      restaurantId: parsed.data.restaurantId,
+      eventType: 'SESSION_OPENED',
+      targetRole: 'waiter',
+      tableNumber: tblSession.tableNumber,
+      title: `Session Opened · Table ${tblSession.tableNumber}`,
+      message: `${tblSession.sessionCode} started for ${tblSession.guestName} (${tblSession.guestCount} guests).`,
+      dedupeKey: `SESSION_OPENED:${tblSession.id}`,
+    });
+  }
+  res.status(created ? 201 : 200).json({ session: tblSession, created });
+});
+
+app.post('/api/table-sessions/:id/request-bill', rateLimit(30, 60_000), (req, res) => {
+  const sessionId = req.params.id.trim();
+  const restaurantId = typeof req.body?.restaurantId === 'string' ? req.body.restaurantId.trim() : '';
+  if (!sessionId || !restaurantId) {
+    res.status(400).json({ error: 'sessionId and restaurantId are required.' });
+    return;
+  }
+  const updated = markSessionBillingRequested(sessionId, restaurantId);
+  if (!updated) {
+    res.status(404).json({ error: 'Table session not found.' });
+    return;
+  }
+  broadcastRealtimeWsEvent(restaurantId, 'session:updated', updated);
+  pushAndBroadcastNotification({
+    restaurantId,
+    eventType: 'BILL_REQUESTED',
+    targetRole: 'all',
+    tableNumber: updated.tableNumber,
+    title: `Bill Requested · Table ${updated.tableNumber}`,
+    message: `${updated.sessionCode} requested the running bill (${updated.roundCount} rounds · balance ${updated.remainingBalance.toFixed(2)} ${updated.currency}).`,
+    dedupeKey: `BILL_REQUESTED:${updated.id}:${Math.floor(Date.now() / 15000)}`,
+  });
+  res.json({ session: updated });
+});
+
+const sessionPaySchema = z.object({
+  restaurantId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+  splitMode: z.enum(['full', 'partial', 'equal_split', 'by_round', 'by_items', 'custom']).default('custom'),
+  tipAmount: z.number().min(0).max(200_000).default(0),
+  discountAmount: z.number().min(0).max(200_000).default(0),
+  allocatedRoundIds: z.array(z.string().max(128)).max(50).optional(),
+  allocatedItems: z
+    .array(
+      z.object({
+        roundId: z.string().max(128).optional(),
+        itemName: z.string().max(120),
+        qty: z.number().int().min(1).max(99),
+        amount: z.number().min(0).max(1_300_000),
+      }),
+    )
+    .max(100)
+    .optional(),
+  idempotencyKey: z.string().max(128).optional(),
+  guestCheckout: z.boolean().optional(),
+  legs: z
+    .array(
+      z.object({
+        payerName: z.string().min(1).max(60),
+        method: z.enum([
+          'upi',
+          'card',
+          'cash',
+          'wallet',
+          'loyalty',
+          'online',
+          'cod',
+          'cop',
+          'apple_pay',
+          'mada',
+          'stc_pay',
+          'tap',
+          'hyperpay',
+          'paytabs',
+          'tabby',
+          'tamara',
+        ]),
+        amount: z.number().positive().max(1_300_000),
+      }),
+    )
+    .min(1)
+    .max(20),
+});
+
+app.post('/api/table-sessions/:id/pay', (req, res) => {
+  const sessionId = req.params.id.trim();
+  const parsed = sessionPaySchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid table session payment payload.' });
+    return;
+  }
+  const authSession = getAuthenticatedRbac(req);
+  if (!parsed.data.guestCheckout) {
+    if (!authSession || !authSession.user.active) {
+      res.status(401).json({ error: 'Authentication required to record staff payments.' });
+      return;
+    }
+    if (!canAccessRestaurant(authSession, parsed.data.restaurantId)) {
+      res.status(403).json({ error: 'Access denied for this restaurant.' });
+      return;
+    }
+    if (!checkPermission(authSession, 'payments', 'create')) {
+      res.status(403).json({ error: 'Access denied: missing permission payments:create.' });
+      return;
+    }
+  } else {
+    // Guest QR self-pay: cash legs are blocked for unverified self-pay (cash must be collected by cashier/waiter)
+    const hasCashLeg = parsed.data.legs.some((l) => l.method === 'cash' || l.method === 'cod' || l.method === 'cop');
+    if (hasCashLeg && !authSession) {
+      res.status(400).json({ error: 'Cash payments must be recorded by your waiter or cashier. Choose card, Apple Pay, mada, STC Pay, or online.' });
+      return;
+    }
+  }
+
+  const actorName = authSession
+    ? authSession.user.name || authSession.user.email || 'Cashier'
+    : parsed.data.legs[0]?.payerName || 'QR Guest Self-Pay';
+
+  try {
+    const result = recordSessionPayment({
+      restaurantId: parsed.data.restaurantId,
+      sessionId,
+      legs: parsed.data.legs,
+      splitMode: parsed.data.splitMode,
+      tipAmount: parsed.data.tipAmount,
+      discountAmount: parsed.data.discountAmount,
+      allocatedRoundIds: parsed.data.allocatedRoundIds,
+      allocatedItems: parsed.data.allocatedItems,
+      recordedBy: actorName,
+      idempotencyKey: parsed.data.idempotencyKey,
+    });
+
+    if (result.updatedOrders.length > 0) {
+      const curList = liveOrdersByRestaurant.get(parsed.data.restaurantId) ?? [];
+      const updMap = new Map(result.updatedOrders.map((u) => [u.id, u as unknown as LiveOrderPayload]));
+      const nextList = curList.map((o) => updMap.get(o.id) || o);
+      liveOrdersByRestaurant.set(parsed.data.restaurantId, nextList);
+      result.updatedOrders.forEach((u) => broadcastOrderEvent(parsed.data.restaurantId, 'order:updated', u as unknown as LiveOrderPayload));
+    }
+
+    broadcastRealtimeWsEvent(parsed.data.restaurantId, 'session:updated', result.session);
+    const collectedAmt = Math.round(parsed.data.legs.reduce((s, l) => s + l.amount, 0) * 100) / 100;
+
+    if (!result.duplicate) {
+      const aud: AuditLogRecord = {
+        id: `aud-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+        restaurantId: parsed.data.restaurantId,
+        actorUid: authSession?.user.id || 'guest-qr',
+        actorRole: authSession?.roles[0]?.name || 'guest',
+        action: result.autoClosed ? 'session.settled_and_auto_closed' : 'session.partial_payment',
+        entityType: 'table_session',
+        entityId: result.session.id,
+        summary: `${result.autoClosed ? 'Full payment & auto-closure' : 'Partial payment'} of ${collectedAmt.toFixed(2)} ${result.session.currency} on Table ${result.session.tableNumber} (${result.session.sessionCode}) · Receipt ${result.receiptRef}.`,
+        createdAtMs: Date.now(),
+      };
+      upsertLocalDoc('auditLogs', aud.id, aud);
+
+      pushAndBroadcastNotification({
+        restaurantId: parsed.data.restaurantId,
+        eventType: result.autoClosed ? 'SESSION_CLOSED' : 'PARTIAL_PAYMENT_COMPLETED',
+        targetRole: 'all',
+        tableNumber: result.session.tableNumber,
+        title: result.autoClosed
+          ? `Table ${result.session.tableNumber} Settled & Auto-Closed`
+          : `Partial Payment · Table ${result.session.tableNumber}`,
+        message: result.autoClosed
+          ? `Session ${result.session.sessionCode} settled in full (${result.receiptRef}) and table marked available.`
+          : `Collected ${collectedAmt.toFixed(2)} ${result.session.currency} (${result.receiptRef}). Remaining balance: ${result.session.remainingBalance.toFixed(2)} ${result.session.currency}.`,
+        dedupeKey: `PAY:${result.session.id}:${result.receiptRef}`,
+      });
+    }
+
+    if (result.releasedTableId) {
+      const tblDoc = getLocalDoc<RestaurantTable>('tables', result.releasedTableId);
+      if (tblDoc) broadcastRealtimeWsEvent(parsed.data.restaurantId, 'table:updated', tblDoc);
+    }
+
+    res.status(result.duplicate ? 200 : 201).json(result);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to process payment.' });
+  }
+});
+
+app.post('/api/table-sessions/:id/close', (req, res) => {
+  const sessionId = req.params.id.trim();
+  const authSession = getAuthenticatedRbac(req);
+  if (!authSession || !authSession.user.active) {
+    res.status(401).json({ error: 'Authentication required to close table sessions.' });
+    return;
+  }
+  const parsed = z
+    .object({
+      restaurantId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+      force: z.boolean().optional(),
+      reason: z.string().max(240).optional(),
+    })
+    .safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid session close payload.' });
+    return;
+  }
+  if (!canAccessRestaurant(authSession, parsed.data.restaurantId)) {
+    res.status(403).json({ error: 'Access denied for this restaurant.' });
+    return;
+  }
+  try {
+    const { session: closed, releasedTableId } = closeTableSessionManual({
+      restaurantId: parsed.data.restaurantId,
+      sessionId,
+      closedBy: authSession.user.name || authSession.user.email || 'Manager',
+      force: parsed.data.force,
+      reason: parsed.data.reason,
+    });
+    const aud: AuditLogRecord = {
+      id: `aud-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+      restaurantId: parsed.data.restaurantId,
+      actorUid: authSession.user.id,
+      actorRole: authSession.roles[0]?.name || 'manager',
+      action: 'session.closed_manual',
+      entityType: 'table_session',
+      entityId: closed.id,
+      summary: `Session ${closed.sessionCode} (Table ${closed.tableNumber}) closed manually by ${closed.closedBy || 'staff'}.`,
+      createdAtMs: Date.now(),
+    };
+    upsertLocalDoc('auditLogs', aud.id, aud);
+    broadcastRealtimeWsEvent(parsed.data.restaurantId, 'session:updated', closed);
+    const tblDoc = getLocalDoc<RestaurantTable>('tables', releasedTableId);
+    if (tblDoc) broadcastRealtimeWsEvent(parsed.data.restaurantId, 'table:updated', tblDoc);
+    pushAndBroadcastNotification({
+      restaurantId: parsed.data.restaurantId,
+      eventType: 'SESSION_CLOSED',
+      targetRole: 'all',
+      tableNumber: closed.tableNumber,
+      title: `Session Closed · Table ${closed.tableNumber}`,
+      message: `${closed.sessionCode} closed and Table ${closed.tableNumber} marked available.`,
+      dedupeKey: `SESSION_CLOSED_MANUAL:${closed.id}`,
+    });
+    res.json({ session: closed });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to close session.' });
+  }
+});
+
+app.post('/api/table-sessions/:id/transfer', (req, res) => {
+  const sessionId = req.params.id.trim();
+  const authSession = getAuthenticatedRbac(req);
+  if (!authSession || !authSession.user.active) {
+    res.status(401).json({ error: 'Authentication required to transfer table sessions.' });
+    return;
+  }
+  const parsed = z
+    .object({
+      restaurantId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+      toTableId: z.string().min(1).max(128),
+      toTableNumber: z.string().min(1).max(24),
+    })
+    .safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid session transfer payload.' });
+    return;
+  }
+  if (!canAccessRestaurant(authSession, parsed.data.restaurantId)) {
+    res.status(403).json({ error: 'Access denied for this restaurant.' });
+    return;
+  }
+  const prevSession = getTableSessionById(sessionId, parsed.data.restaurantId);
+  if (!prevSession) {
+    res.status(404).json({ error: 'Table session not found.' });
+    return;
+  }
+  const oldTableId = prevSession.tableId;
+  const moved = transferTableSession({
+    restaurantId: parsed.data.restaurantId,
+    sessionId,
+    toTableId: parsed.data.toTableId,
+    toTableNumber: parsed.data.toTableNumber,
+  });
+  if (!moved) {
+    res.status(404).json({ error: 'Unable to transfer table session.' });
+    return;
+  }
+  broadcastRealtimeWsEvent(parsed.data.restaurantId, 'session:updated', moved);
+  const oldTbl = getLocalDoc<RestaurantTable>('tables', oldTableId);
+  if (oldTbl) broadcastRealtimeWsEvent(parsed.data.restaurantId, 'table:updated', oldTbl);
+  const newTbl = getLocalDoc<RestaurantTable>('tables', moved.tableId);
+  if (newTbl) broadcastRealtimeWsEvent(parsed.data.restaurantId, 'table:updated', newTbl);
+  res.json({ session: moved });
+});
+
+app.get('/api/analytics/billing', (req, res) => {
+  const restaurantId = typeof req.query.restaurantId === 'string' ? req.query.restaurantId.trim() : '';
+  if (!restaurantId || !/^[a-zA-Z0-9_-]+$/.test(restaurantId)) {
+    res.status(400).json({ error: 'Valid restaurantId query parameter is required.' });
+    return;
+  }
+  const branchId = typeof req.query.branchId === 'string' ? req.query.branchId.trim() : 'all';
+  const authSession = getAuthenticatedRbac(req);
+  if (authSession && !canAccessRestaurant(authSession, restaurantId)) {
+    res.status(403).json({ error: 'Access denied for this restaurant.' });
+    return;
+  }
+  const branches = listLocalDocs<Branch>('branches').filter((b) => b.restaurantId === restaurantId);
+  const report = buildBillingAnalyticsReport({ restaurantId, branchId, branches });
+  res.json({ report });
 });
 
 // ---------- Dynamic RBAC & Permission Management Center API ----------
@@ -4184,7 +4942,7 @@ app.post('/api/service-requests', rateLimit(30, 60_000), (req, res) => {
       restaurantId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
       tableId: z.string().min(1).max(128),
       tableNumber: z.string().min(1).max(20),
-      type: z.enum(['waiter', 'water', 'bill', 'issue', 'other']),
+      type: z.enum(['waiter', 'call_waiter', 'water', 'bill', 'cutlery', 'issue', 'other']),
       note: z.string().max(240).default(''),
       status: z.enum(['open', 'acknowledged', 'resolved']).default('open'),
       createdBy: z.string().max(128).default('guest'),
@@ -4200,6 +4958,28 @@ app.post('/api/service-requests', rateLimit(30, 60_000), (req, res) => {
     createdAtMs: parsed.data.createdAtMs ?? Date.now(),
   };
   upsertLocalDoc('serviceRequests', record.id, record);
+
+  if (record.type === 'bill') {
+    const activeSess = getActiveSessionForTable(record.restaurantId, record.tableId);
+    if (activeSess) {
+      const updated = markSessionBillingRequested(activeSess.id, record.restaurantId);
+      if (updated) broadcastRealtimeWsEvent(record.restaurantId, 'session:updated', updated);
+    }
+  }
+
+  pushAndBroadcastNotification({
+    restaurantId: record.restaurantId,
+    eventType: record.type === 'bill' ? 'BILL_REQUESTED' : 'WAITER_CALLED',
+    targetRole: record.type === 'bill' ? 'all' : 'waiter',
+    tableNumber: record.tableNumber,
+    title:
+      record.type === 'bill'
+        ? `Bill Requested · Table ${record.tableNumber}`
+        : `Guest Request · Table ${record.tableNumber}`,
+    message: record.note || `Table ${record.tableNumber} requested ${record.type.replace('_', ' ')}.`,
+    dedupeKey: `SR:${record.id}`,
+  });
+
   res.status(201).json({ request: record });
 });
 
@@ -4965,6 +5745,7 @@ async function startServer() {
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`DineFlow server listening on http://localhost:${PORT}`);
   });
+  attachLiveAiWebSockets(server);
 
   // Check for due scheduled WhatsApp campaigns every 60 seconds
   const scheduledCampaignTimer = setInterval(() => {

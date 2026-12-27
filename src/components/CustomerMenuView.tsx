@@ -7,6 +7,8 @@ import {
   CheckCircle2,
   ChefHat,
   Clock,
+  CreditCard,
+  Layers,
   Mail,
   MessageCircle,
   Mic,
@@ -14,6 +16,7 @@ import {
   PackageCheck,
   Phone,
   Plus,
+  Receipt,
   Search,
   ShoppingBag,
   User,
@@ -35,6 +38,9 @@ import type {
   RestaurantTable,
   SavedAddress,
   ServiceRequestRecord,
+  SettlementLeg,
+  SplitBillMode,
+  TableSession,
 } from '../types.ts';
 import {
   calculateLocalTax,
@@ -42,6 +48,7 @@ import {
   formatMoney,
   ORDER_STATUS_META,
 } from '../lib/format.ts';
+import { playRealtimeAlertChime } from '../lib/realtimeClient.ts';
 import {
   DEFAULT_FULFILLMENT_SETTINGS,
   ORDER_TYPE_META,
@@ -119,6 +126,26 @@ interface CustomerMenuViewProps {
     estimatedPrepMinutes?: number;
   }) => OrderRecord;
   onRaiseServiceRequest: (type: ServiceRequestRecord['type'], note: string) => void;
+  tableSessions?: TableSession[];
+  onOpenTableSession?: (params: {
+    tableId: string;
+    tableNumber: string;
+    branchId?: string;
+    guestName?: string;
+    guestCount?: number;
+  }) => Promise<TableSession | null>;
+  onRequestSessionBill?: (sessionId: string) => Promise<TableSession | null>;
+  onPayTableSession?: (params: {
+    sessionId: string;
+    splitMode: SplitBillMode;
+    legs: SettlementLeg[];
+    tipAmount?: number;
+    discountAmount?: number;
+    allocatedRoundIds?: string[];
+    allocatedItems?: { roundId?: string; itemName: string; qty: number; amount: number }[];
+    guestCheckout?: boolean;
+    idempotencyKey?: string;
+  }) => Promise<{ session: TableSession; receiptRef: string; autoClosed: boolean }>;
   firebaseUser?: FirebaseUser | null;
   onFirebaseSignIn?: () => Promise<void>;
 }
@@ -182,6 +209,10 @@ export function CustomerMenuView({
   onSwitchTable,
   onSubmitCustomerOrder,
   onRaiseServiceRequest,
+  tableSessions = [],
+  onOpenTableSession,
+  onRequestSessionBill,
+  onPayTableSession,
   firebaseUser,
   onFirebaseSignIn,
 }: CustomerMenuViewProps) {
@@ -283,7 +314,29 @@ export function CustomerMenuView({
   const [consentToken, setConsentToken] = useState<string | null>(null);
   const [withdrawingConsent, setWithdrawingConsent] = useState(false);
   const [consentWithdrawn, setConsentWithdrawn] = useState(false);
+  const [showRunningBill, setShowRunningBill] = useState(false);
+  const [openingSessionBusy, setOpeningSessionBusy] = useState(false);
+  const [billRequestBusy, setBillRequestBusy] = useState(false);
+  const [guestSplitMode, setGuestSplitMode] = useState<SplitBillMode>('full');
+  const [guestSelectedRoundIds, setGuestSelectedRoundIds] = useState<string[]>([]);
+  const [guestEqualSplitCount, setGuestEqualSplitCount] = useState(2);
+  const [guestPartialAmount, setGuestPartialAmount] = useState('');
+  const [guestTipPct, setGuestTipPct] = useState(0);
+  const [guestPayMethod, setGuestPayMethod] = useState<SettlementLeg['method']>('online');
+  const [guestPayBusy, setGuestPayBusy] = useState(false);
+  const [guestPayFeedback, setGuestPayFeedback] = useState('');
   const prevStatusRef = useRef<{ id: string; status: OrderRecord['status']; eta?: number } | null>(null);
+
+  const activeSession = useMemo(
+    () =>
+      orderType === 'dine_in'
+        ? tableSessions.find(
+            (s) => s.tableId === table.id && (s.status === 'open' || s.status === 'billing'),
+          )
+        : undefined,
+    [tableSessions, orderType, table.id],
+  );
+  const nextRoundNumber = activeSession ? activeSession.roundCount + 1 : 1;
 
   useEffect(() => {
     const onToken = (ev: Event) => {
@@ -605,6 +658,7 @@ export function CustomerMenuView({
         if (trackedOrder.status === 'accepted' && trackedOrder.estimatedPrepMinutes) {
           const msg = `Kitchen Chief approved! Estimated time: ${trackedOrder.estimatedPrepMinutes} min.`;
           setToast(msg);
+          playRealtimeAlertChime('round');
           fireBrowserNotif(`Order ${trackedOrder.orderNumber} Accepted`, msg);
           try {
             navigator.vibrate?.([120, 60, 120]);
@@ -620,6 +674,7 @@ export function CustomerMenuView({
         } else if (trackedOrder.status === 'ready') {
           const msg = `YOUR FOOD IS READY! Order ${trackedOrder.orderNumber} for Table ${trackedOrder.tableNumber} is coming to your table.`;
           setToast(msg);
+          playRealtimeAlertChime('ready');
           fireBrowserNotif('YOUR FOOD IS READY!', msg);
           try {
             navigator.vibrate?.([220, 80, 220, 80, 220]);
@@ -1089,6 +1144,127 @@ export function CustomerMenuView({
         </div>
       )}
 
+      {/* Open Table Session & Live Running Bill Bar (Dine-In QR) */}
+      {orderType === 'dine_in' && (
+        <div className="bg-white border border-slate-200 rounded-2xl p-4 flex flex-col md:flex-row md:items-center md:justify-between gap-3 shadow-xs">
+          {activeSession ? (
+            <>
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1 rounded-md bg-orange-50 border border-orange-200 px-2 py-0.5 text-[11px] font-bold text-orange-800 font-mono">
+                    <Layers className="w-3 h-3" /> Session {activeSession.sessionCode}
+                  </span>
+                  <span className="rounded-md bg-slate-900 text-white px-2 py-0.5 text-[11px] font-bold font-mono">
+                    {activeSession.roundCount} {activeSession.roundCount === 1 ? 'Round' : 'Rounds'} · Next: Round {nextRoundNumber}
+                  </span>
+                  <span
+                    className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${
+                      activeSession.status === 'billing'
+                        ? 'bg-amber-100 text-amber-800'
+                        : activeSession.paymentStatus === 'partial'
+                          ? 'bg-sky-100 text-sky-800'
+                          : 'bg-emerald-100 text-emerald-800'
+                    }`}
+                  >
+                    {activeSession.status === 'billing'
+                      ? 'Bill Requested'
+                      : activeSession.paymentStatus === 'partial'
+                        ? 'Partially Paid'
+                        : 'Session Open'}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-600 font-mono tabular-nums">
+                  Running Total <strong className="text-slate-900">{formatMoney(activeSession.totalAmount, restaurant.currency)}</strong>
+                  {' · '}Paid <strong className="text-emerald-700">{formatMoney(activeSession.paidAmount, restaurant.currency)}</strong>
+                  {' · '}Due <strong className="text-orange-700">{formatMoney(activeSession.remainingBalance, restaurant.currency)}</strong>
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setGuestPayFeedback('');
+                    setGuestSelectedRoundIds(
+                      (activeSession.rounds || [])
+                        .filter((r) => r.totalAmount - r.paidAmount > 0.01 && r.status !== 'cancelled')
+                        .map((r) => r.id),
+                    );
+                    setShowRunningBill(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-slate-900 text-white rounded-xl hover:bg-slate-800"
+                >
+                  <Receipt className="w-3.5 h-3.5" /> Running Bill &amp; Split Pay
+                </button>
+                {onRequestSessionBill && activeSession.status !== 'billing' && (
+                  <button
+                    type="button"
+                    disabled={billRequestBusy}
+                    onClick={async () => {
+                      setBillRequestBusy(true);
+                      try {
+                        await onRequestSessionBill(activeSession.id);
+                        onRaiseServiceRequest(
+                          'bill',
+                          `Guest requested final running bill for Session ${activeSession.sessionCode} (Table ${table.tableNumber})`,
+                        );
+                        setToast(`Bill requested for Session ${activeSession.sessionCode}.`);
+                      } catch (err) {
+                        setToast(err instanceof Error ? err.message : 'Unable to request bill.');
+                      } finally {
+                        setBillRequestBusy(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold border border-amber-300 bg-amber-50 text-amber-900 rounded-xl hover:bg-amber-100 disabled:opacity-50"
+                  >
+                    <CreditCard className="w-3.5 h-3.5" /> {billRequestBusy ? 'Requesting...' : 'Ask for Bill'}
+                  </button>
+                )}
+              </div>
+            </>
+          ) : (
+            <>
+              <div>
+                <p className="text-xs font-bold text-slate-900">
+                  Table {table.tableNumber} · Ready for Round 1
+                </p>
+                <p className="text-[11px] text-slate-500">
+                  Place multiple rounds on one running tab and pay in full, partially, or split at any time.
+                </p>
+              </div>
+              {onOpenTableSession && table.qrActive && (
+                <button
+                  type="button"
+                  disabled={openingSessionBusy}
+                  onClick={async () => {
+                    setOpeningSessionBusy(true);
+                    try {
+                      const created = await onOpenTableSession({
+                        tableId: table.id,
+                        tableNumber: table.tableNumber,
+                        branchId: table.branchId || activeBranchId,
+                        guestName: guestName.trim() || `Table ${table.tableNumber} Guest`,
+                        guestCount: 2,
+                      });
+                      if (created) {
+                        setToast(`Opened Table Session ${created.sessionCode} for Table ${table.tableNumber}.`);
+                      }
+                    } catch (err) {
+                      setToast(err instanceof Error ? err.message : 'Could not open table session.');
+                    } finally {
+                      setOpeningSessionBusy(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold border border-slate-300 bg-slate-50 text-slate-900 rounded-xl hover:bg-slate-100 disabled:opacity-50 self-start md:self-auto"
+                >
+                  <Layers className="w-3.5 h-3.5 text-orange-600" />
+                  {openingSessionBusy ? 'Opening...' : 'Start Table Session'}
+                </button>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
       {toast && (
         <div className="fixed bottom-20 left-1/2 -translate-x-1/2 z-50 bg-slate-900 text-white text-xs font-medium px-4 py-2.5 rounded-xl shadow-lg">
           {toast}
@@ -1482,7 +1658,9 @@ export function CustomerMenuView({
               <ShoppingBag className="w-4 h-4 text-orange-400 shrink-0" />
               <span className="truncate">
                 {totalCount} {totalCount === 1 ? 'item' : 'items'} ·{' '}
-                {orderType === 'dine_in' ? `Table ${table.tableNumber}` : ORDER_TYPE_META[orderType].label}
+                {orderType === 'dine_in'
+                  ? `Table ${table.tableNumber} (Round ${nextRoundNumber})`
+                  : ORDER_TYPE_META[orderType].label}
               </span>
             </span>
             <span className="text-xs sm:text-sm font-mono font-bold tabular-nums shrink-0">
@@ -2382,7 +2560,9 @@ export function CustomerMenuView({
                   <CheckCircle2 className="w-4 h-4" />
                   {placing
                     ? 'Confirming Order...'
-                    : `Confirm ${ORDER_TYPE_META[orderType].label} Order (${formatMoney(payableTotal, restaurant.currency)})`}
+                    : orderType === 'dine_in'
+                      ? `Confirm & Add Round ${nextRoundNumber} (${formatMoney(payableTotal, restaurant.currency)})`
+                      : `Confirm ${ORDER_TYPE_META[orderType].label} Order (${formatMoney(payableTotal, restaurant.currency)})`}
                 </button>
               </form>
             )}
@@ -2539,6 +2719,346 @@ export function CustomerMenuView({
           </div>
         </div>
       )}
+
+      {/* Running Bill & Guest Self-Pay Modal */}
+      {showRunningBill && activeSession && (() => {
+        const rounds = activeSession.rounds || [];
+        const transactions = activeSession.transactions || [];
+        const remainingDue = Math.max(0, activeSession.remainingBalance);
+        const roundsSelectedTotal = rounds
+          .filter((r) => guestSelectedRoundIds.includes(r.id))
+          .reduce((s, r) => s + Math.max(0, r.totalAmount - r.paidAmount), 0);
+        const rawPayTarget =
+          guestSplitMode === 'full'
+            ? remainingDue
+            : guestSplitMode === 'by_round'
+              ? Math.min(remainingDue, Math.round(roundsSelectedTotal * 100) / 100)
+              : guestSplitMode === 'equal_split'
+                ? Math.min(
+                    remainingDue,
+                    Math.round((remainingDue / Math.max(2, guestEqualSplitCount)) * 100) / 100,
+                  )
+                : Math.min(remainingDue, Math.max(0, Number(guestPartialAmount) || 0));
+        const tipAmt = Math.round(((rawPayTarget * guestTipPct) / 100) * 100) / 100;
+        const totalPayNow = Math.round((rawPayTarget + tipAmt) * 100) / 100;
+
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
+            <div className="bg-white rounded-t-3xl sm:rounded-2xl max-w-xl w-full p-5 space-y-4 max-h-[92vh] overflow-y-auto">
+              <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-3">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <Receipt className="w-4 h-4 text-orange-600" />
+                    <h2 className="text-base font-bold text-slate-900">
+                      Running Bill · Table {activeSession.tableNumber}
+                    </h2>
+                  </div>
+                  <p className="text-xs text-slate-500 mt-0.5 font-mono">
+                    Session {activeSession.sessionCode} · {activeSession.roundCount}{' '}
+                    {activeSession.roundCount === 1 ? 'Round' : 'Rounds'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowRunningBill(false)}
+                  className="p-1.5 text-slate-400 hover:text-slate-700"
+                  aria-label="Close running bill"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2.5 text-xs">
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-3">
+                  <p className="text-slate-500">Running Total</p>
+                  <p className="font-mono font-bold text-sm text-slate-900 mt-0.5 tabular-nums">
+                    {formatMoney(activeSession.totalAmount, restaurant.currency)}
+                  </p>
+                </div>
+                <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3">
+                  <p className="text-emerald-700">Paid So Far</p>
+                  <p className="font-mono font-bold text-sm text-emerald-900 mt-0.5 tabular-nums">
+                    {formatMoney(activeSession.paidAmount, restaurant.currency)}
+                  </p>
+                </div>
+                <div className="bg-orange-50 border border-orange-200 rounded-xl p-3">
+                  <p className="text-orange-800">Remaining Due</p>
+                  <p className="font-mono font-bold text-sm text-orange-950 mt-0.5 tabular-nums">
+                    {formatMoney(remainingDue, restaurant.currency)}
+                  </p>
+                </div>
+              </div>
+
+              {/* Rounds Breakdown */}
+              <div className="space-y-2">
+                <h3 className="text-xs font-bold text-slate-800 uppercase tracking-wide">
+                  Ordered Rounds ({rounds.length})
+                </h3>
+                {rounds.length === 0 ? (
+                  <p className="text-xs text-slate-500 bg-slate-50 border border-slate-200 rounded-xl p-3">
+                    No rounds placed in this session yet. Add dishes from the menu to place Round 1.
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {rounds.map((r) => {
+                      const rDue = Math.max(0, Math.round((r.totalAmount - r.paidAmount) * 100) / 100);
+                      const statusMeta = ORDER_STATUS_META[r.status] || {
+                        label: r.status,
+                        colorClass: 'text-slate-600',
+                      };
+                      return (
+                        <div key={r.id} className="border border-slate-200 rounded-xl p-3 space-y-2 text-xs">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              {guestSplitMode === 'by_round' && rDue > 0.01 && r.status !== 'cancelled' && (
+                                <input
+                                  type="checkbox"
+                                  checked={guestSelectedRoundIds.includes(r.id)}
+                                  onChange={(e) => {
+                                    setGuestSelectedRoundIds((prev) =>
+                                      e.target.checked
+                                        ? [...prev, r.id]
+                                        : prev.filter((id) => id !== r.id),
+                                    );
+                                  }}
+                                  className="w-4 h-4 accent-orange-600 rounded"
+                                />
+                              )}
+                              <span className="font-mono font-bold text-slate-900">
+                                Round {r.roundNumber} · {r.orderNumber}
+                              </span>
+                              <span className={`font-semibold ${statusMeta.colorClass}`}>
+                                {statusMeta.label}
+                              </span>
+                            </div>
+                            <div className="text-right font-mono tabular-nums">
+                              <span className="font-bold text-slate-900">
+                                {formatMoney(r.totalAmount, restaurant.currency)}
+                              </span>
+                              {r.paidAmount > 0 && (
+                                <span className="block text-[10px] text-emerald-700">
+                                  Paid {formatMoney(r.paidAmount, restaurant.currency)} · Due {formatMoney(rDue, restaurant.currency)}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          <ul className="text-[11px] text-slate-600 space-y-0.5 pl-1">
+                            {r.items.map((it, idx) => (
+                              <li key={`${it.productId}-${idx}`} className="flex justify-between gap-2">
+                                <span>
+                                  {it.quantity}× {it.name}
+                                </span>
+                                <span className="font-mono tabular-nums">
+                                  {formatMoney(it.unitPrice * it.quantity, restaurant.currency)}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Payment Ledger */}
+              {transactions.length > 0 && (
+                <div className="space-y-1.5">
+                  <h3 className="text-xs font-bold text-slate-800 uppercase tracking-wide">
+                    Payment History ({transactions.length})
+                  </h3>
+                  <div className="border border-slate-200 rounded-xl divide-y divide-slate-100 text-xs">
+                    {transactions.map((tx) => (
+                      <div key={tx.id} className="px-3 py-2 flex items-center justify-between gap-2">
+                        <div>
+                          <span className="font-mono font-semibold text-slate-900">{tx.receiptRef}</span>
+                          <span className="text-slate-500 ml-1.5 uppercase text-[10px]">
+                            {tx.method.replace('_', ' ')} · {tx.payerName}
+                          </span>
+                        </div>
+                        <span className="font-mono font-bold text-emerald-700 tabular-nums">
+                          {formatMoney(tx.amount, restaurant.currency)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {guestPayFeedback && (
+                <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3.5 py-2.5 text-xs font-medium text-emerald-900">
+                  {guestPayFeedback}
+                </div>
+              )}
+
+              {/* Guest Self-Pay Non-Cash Section */}
+              {onPayTableSession && remainingDue > 0.01 && (
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-xs font-bold text-slate-900">Pay Your Share Online</h3>
+                    <span className="text-[11px] text-slate-500">Digital / Card / GCC Gateways</span>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-xs">
+                    {(
+                      [
+                        { key: 'full', label: 'Full Due' },
+                        { key: 'by_round', label: 'By Round' },
+                        { key: 'equal_split', label: 'Split Equal' },
+                        { key: 'partial', label: 'Custom Amount' },
+                      ] as const
+                    ).map((m) => (
+                      <button
+                        key={m.key}
+                        type="button"
+                        onClick={() => setGuestSplitMode(m.key)}
+                        className={`py-2 px-2 rounded-lg font-semibold border transition-colors ${
+                          guestSplitMode === m.key
+                            ? 'bg-slate-900 text-white border-slate-900'
+                            : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {guestSplitMode === 'equal_split' && (
+                    <div className="flex items-center justify-between gap-2 text-xs bg-white border border-slate-200 rounded-lg px-3 py-2">
+                      <span className="text-slate-700 font-medium">Split between how many guests?</span>
+                      <input
+                        type="number"
+                        min={2}
+                        max={20}
+                        value={guestEqualSplitCount}
+                        onChange={(e) =>
+                          setGuestEqualSplitCount(Math.max(2, Math.min(20, Number(e.target.value) || 2)))
+                        }
+                        className="w-16 px-2 py-1 border border-slate-200 rounded font-mono text-center"
+                      />
+                    </div>
+                  )}
+
+                  {guestSplitMode === 'partial' && (
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                        Enter Partial Payment Amount ({restaurant.currency})
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={remainingDue}
+                        step="0.01"
+                        value={guestPartialAmount}
+                        onChange={(e) => setGuestPartialAmount(e.target.value)}
+                        placeholder={`Up to ${remainingDue.toFixed(2)}`}
+                        className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg bg-white"
+                      />
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                        Payment Gateway / Method
+                      </label>
+                      <select
+                        value={guestPayMethod}
+                        onChange={(e) => setGuestPayMethod(e.target.value as SettlementLeg['method'])}
+                        className="w-full px-2.5 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                      >
+                        <option value="online">Online Payment</option>
+                        <option value="apple_pay">Apple Pay</option>
+                        <option value="mada">mada (GCC)</option>
+                        <option value="stc_pay">STC Pay</option>
+                        <option value="tap">Tap Payments</option>
+                        <option value="hyperpay">HyperPay</option>
+                        <option value="paytabs">PayTabs</option>
+                        <option value="tabby">Tabby (BNPL)</option>
+                        <option value="tamara">Tamara (BNPL)</option>
+                        <option value="card">Credit / Debit Card</option>
+                        <option value="upi">UPI</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                        Optional Tip (%)
+                      </label>
+                      <div className="flex gap-1">
+                        {[0, 5, 10, 15].map((pct) => (
+                          <button
+                            key={pct}
+                            type="button"
+                            onClick={() => setGuestTipPct(pct)}
+                            className={`flex-1 py-2 text-xs font-mono font-semibold rounded-lg border ${
+                              guestTipPct === pct
+                                ? 'bg-orange-600 text-white border-orange-600'
+                                : 'bg-white text-slate-700 border-slate-200'
+                            }`}
+                          >
+                            {pct}%
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={guestPayBusy || rawPayTarget <= 0}
+                    onClick={async () => {
+                      if (rawPayTarget <= 0) return;
+                      setGuestPayBusy(true);
+                      setGuestPayFeedback('');
+                      try {
+                        const result = await onPayTableSession({
+                          sessionId: activeSession.id,
+                          splitMode: guestSplitMode,
+                          legs: [
+                            {
+                              payerName: guestName.trim() || `Table ${activeSession.tableNumber} Guest`,
+                              method: guestPayMethod,
+                              amount: rawPayTarget,
+                            },
+                          ],
+                          tipAmount: tipAmt,
+                          allocatedRoundIds:
+                            guestSplitMode === 'by_round' ? guestSelectedRoundIds : undefined,
+                          guestCheckout: true,
+                          idempotencyKey: `guest-${activeSession.id}-${Date.now()}`,
+                        });
+                        playRealtimeAlertChime('payment');
+                        if (result.autoClosed) {
+                          setGuestPayFeedback(
+                            `Paid in full (${result.receiptRef}). Session closed & Table ${activeSession.tableNumber} released. Thank you!`,
+                          );
+                          setToast(`Table ${activeSession.tableNumber} settled & closed!`);
+                        } else {
+                          setGuestPayFeedback(
+                            `Partial payment recorded (${result.receiptRef}). Remaining balance: ${formatMoney(result.session.remainingBalance, restaurant.currency)}.`,
+                          );
+                          setToast(`Payment ${result.receiptRef} confirmed.`);
+                        }
+                      } catch (err) {
+                        setGuestPayFeedback(
+                          err instanceof Error ? err.message : 'Unable to complete payment.',
+                        );
+                      } finally {
+                        setGuestPayBusy(false);
+                      }
+                    }}
+                    className="w-full py-3 text-xs font-bold bg-emerald-600 text-white rounded-xl hover:bg-emerald-700 disabled:opacity-50"
+                  >
+                    {guestPayBusy
+                      ? 'Processing Payment...'
+                      : `Pay ${formatMoney(totalPayNow, restaurant.currency)} Now`}
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

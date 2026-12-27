@@ -12,17 +12,21 @@ import {
   Building2,
   CalendarClock,
   CheckCircle2,
+  CreditCard,
+  Download,
   TrendingUp,
   Users,
 } from 'lucide-react';
 import type {
   AdvancedState,
+  BillingAnalyticsReport,
   Branch,
   MenuProduct,
   OrderRecord,
   Restaurant,
   StaffShift,
   StaffTask,
+  TableSession,
 } from '../types.ts';
 import { formatMoney } from '../lib/format.ts';
 import { buildFulfillmentAnalyticsReport } from '../lib/fulfillment.ts';
@@ -33,6 +37,8 @@ interface AnalyticsOpsViewProps {
   branches: Branch[];
   activeBranchId: string;
   orders: OrderRecord[];
+  tableSessions?: TableSession[];
+  billingReport?: BillingAnalyticsReport | null;
   products: MenuProduct[];
   advanced: AdvancedState;
   onAutoScheduleShifts: () => void;
@@ -49,6 +55,8 @@ export function AnalyticsOpsView({
   branches,
   activeBranchId,
   orders,
+  tableSessions = [],
+  billingReport,
   products,
   advanced,
   onAutoScheduleShifts,
@@ -67,10 +75,80 @@ export function AnalyticsOpsView({
   );
   const [feedback, setFeedback] = useState('');
 
-  const totalRevenue = useMemo(
-    () => orders.filter((o) => o.status !== 'cancelled').reduce((s, o) => s + o.totalAmount, 0),
-    [orders],
-  );
+  const effectiveBillingReport = useMemo<BillingAnalyticsReport>(() => {
+    if (billingReport && billingReport.totalSessions >= tableSessions.length) {
+      return billingReport;
+    }
+    const scoped =
+      activeBranchId === 'all'
+        ? tableSessions
+        : tableSessions.filter((s) => s.branchId === activeBranchId);
+    const totalSessions = scoped.length;
+    const openSessions = scoped.filter((s) => s.status === 'open' || s.status === 'billing').length;
+    const closedSessions = scoped.filter((s) => s.status === 'closed').length;
+    const autoClosedSessions = scoped.filter((s) => s.autoClosed).length;
+    const partialPaymentSessions = scoped.filter((s) => s.paymentStatus === 'partial').length;
+    const settledSessions = scoped.filter((s) => s.paymentStatus === 'paid').length;
+    const openOutstandingBalance = scoped
+      .filter((s) => s.status === 'open' || s.status === 'billing')
+      .reduce((s, x) => s + x.remainingBalance, 0);
+    const totalBilled = scoped.reduce((s, x) => s + x.totalAmount, 0);
+    const totalCollected = scoped.reduce((s, x) => s + x.paidAmount, 0);
+    const totalTips = scoped.reduce((s, x) => s + x.tipAmount, 0);
+    const totalDiscounts = scoped.reduce((s, x) => s + x.discountAmount, 0);
+    const totalRounds = scoped.reduce((s, x) => s + x.roundCount, 0);
+
+    const methodMap = new Map<string, { method: string; label: string; count: number; amount: number; tipAmount: number }>();
+    for (const s of scoped) {
+      for (const tx of s.transactions || []) {
+        const key = tx.method;
+        const prev = methodMap.get(key) || {
+          method: key,
+          label: key.replace(/_/g, ' ').toUpperCase(),
+          count: 0,
+          amount: 0,
+          tipAmount: 0,
+        };
+        prev.count += 1;
+        prev.amount += tx.amount;
+        prev.tipAmount += tx.tipAmount;
+        methodMap.set(key, prev);
+      }
+    }
+
+    const branchBreakdown = branches.map((b) => {
+      const brSessions = scoped.filter((s) => s.branchId === b.id);
+      return {
+        branchId: b.id,
+        branchName: b.branchCode ? `${b.branchCode} · ${b.name}` : b.name,
+        sessions: brSessions.length,
+        totalBilled: brSessions.reduce((s, x) => s + x.totalAmount, 0),
+        totalCollected: brSessions.reduce((s, x) => s + x.paidAmount, 0),
+        openBalance: brSessions
+          .filter((x) => x.status === 'open' || x.status === 'billing')
+          .reduce((s, x) => s + x.remainingBalance, 0),
+      };
+    });
+
+    return {
+      totalSessions,
+      openSessions,
+      closedSessions,
+      autoClosedSessions,
+      partialPaymentSessions,
+      settledSessions,
+      openOutstandingBalance: Math.round(openOutstandingBalance * 100) / 100,
+      totalBilled: Math.round(totalBilled * 100) / 100,
+      totalCollected: Math.round(totalCollected * 100) / 100,
+      totalTips: Math.round(totalTips * 100) / 100,
+      totalDiscounts: Math.round(totalDiscounts * 100) / 100,
+      avgSpendPerSession: totalSessions ? Math.round((totalBilled / totalSessions) * 100) / 100 : 0,
+      avgRoundsPerSession: totalSessions ? Math.round((totalRounds / totalSessions) * 10) / 10 : 0,
+      paymentMethodBreakdown: Array.from(methodMap.values()).sort((a, b) => b.amount - a.amount),
+      branchBreakdown,
+    };
+  }, [billingReport, tableSessions, branches, activeBranchId]);
+
   const fulfillmentReport = useMemo(
     () => buildFulfillmentAnalyticsReport(orders, branches),
     [orders, branches],
@@ -368,6 +446,178 @@ export function AnalyticsOpsView({
                 </div>
               </div>
             )}
+          </div>
+
+          {/* Table Sessions, Partial Payments & GCC Gateway Billing Analytics */}
+          <div className="space-y-4 pt-3 border-t border-slate-200">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+              <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                <CreditCard className="w-4 h-4 text-orange-600" />
+                Table Sessions, Partial Payments &amp; Gateway Billing Analytics
+              </h2>
+              <button
+                type="button"
+                onClick={() => {
+                  const header = 'Metric,Value\n';
+                  const summaryRows = [
+                    `Total Sessions,${effectiveBillingReport.totalSessions}`,
+                    `Open Sessions,${effectiveBillingReport.openSessions}`,
+                    `Auto-Closed Sessions,${effectiveBillingReport.autoClosedSessions}`,
+                    `Partial Payment Sessions,${effectiveBillingReport.partialPaymentSessions}`,
+                    `Open Table Liability,${effectiveBillingReport.openOutstandingBalance}`,
+                    `Collected Revenue,${effectiveBillingReport.totalCollected}`,
+                    `Avg Spend Per Session,${effectiveBillingReport.avgSpendPerSession}`,
+                    `Avg Rounds Per Session,${effectiveBillingReport.avgRoundsPerSession}`,
+                  ];
+                  const methodRows = effectiveBillingReport.paymentMethodBreakdown.map(
+                    (m) => `Gateway:${m.label},${m.amount} (${m.count} txns / Tips ${m.tipAmount})`,
+                  );
+                  const blob = new Blob([header + [...summaryRows, ...methodRows].join('\n')], {
+                    type: 'text/csv;charset=utf-8',
+                  });
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement('a');
+                  a.href = url;
+                  a.download = 'dineflow-billing-analytics.csv';
+                  a.click();
+                  URL.revokeObjectURL(url);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-white border border-slate-200 rounded-lg hover:bg-slate-50 self-start"
+              >
+                <Download className="w-3.5 h-3.5" /> Export Billing CSV
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+              <div className="bg-orange-50/70 border border-orange-200 rounded-xl p-4 min-w-0">
+                <p className="text-[11px] font-semibold text-orange-800">Open Table Liability</p>
+                <p className="mt-1 text-lg font-bold font-mono tabular-nums text-orange-950 break-words">
+                  {formatMoney(effectiveBillingReport.openOutstandingBalance, restaurant.currency)}
+                </p>
+                <p className="text-[11px] text-orange-700">
+                  {effectiveBillingReport.openSessions} active session{effectiveBillingReport.openSessions === 1 ? '' : 's'}
+                </p>
+              </div>
+              <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl p-4 min-w-0">
+                <p className="text-[11px] font-semibold text-emerald-800">Collected Session Revenue</p>
+                <p className="mt-1 text-lg font-bold font-mono tabular-nums text-emerald-950 break-words">
+                  {formatMoney(effectiveBillingReport.totalCollected, restaurant.currency)}
+                </p>
+                <p className="text-[11px] text-emerald-700">
+                  Tips {formatMoney(effectiveBillingReport.totalTips, restaurant.currency)}
+                </p>
+              </div>
+              <div className="bg-white border border-slate-200 rounded-xl p-4 min-w-0">
+                <p className="text-[11px] font-semibold text-slate-500">Avg Spend / Session</p>
+                <p className="mt-1 text-lg font-bold font-mono tabular-nums text-slate-900 break-words">
+                  {formatMoney(effectiveBillingReport.avgSpendPerSession, restaurant.currency)}
+                </p>
+                <p className="text-[11px] text-slate-500">
+                  {effectiveBillingReport.totalSessions} total sessions
+                </p>
+              </div>
+              <div className="bg-white border border-slate-200 rounded-xl p-4 min-w-0">
+                <p className="text-[11px] font-semibold text-slate-500">Avg Rounds / Session</p>
+                <p className="mt-1 text-lg font-bold font-mono tabular-nums text-slate-900">
+                  {effectiveBillingReport.avgRoundsPerSession}×
+                </p>
+                <p className="text-[11px] text-slate-500">Multi-round dine-in depth</p>
+              </div>
+              <div className="bg-sky-50/70 border border-sky-200 rounded-xl p-4 min-w-0 sm:col-span-2 lg:col-span-1">
+                <p className="text-[11px] font-semibold text-sky-800">Settlement &amp; Auto-Close</p>
+                <p className="mt-1 text-lg font-bold font-mono tabular-nums text-sky-950">
+                  {effectiveBillingReport.settledSessions} / {effectiveBillingReport.autoClosedSessions}
+                </p>
+                <p className="text-[11px] text-sky-700">
+                  {effectiveBillingReport.partialPaymentSessions} partial open
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3 min-w-0">
+                <h3 className="text-sm font-bold text-slate-900">Payment Method &amp; GCC Gateway Breakdown</h3>
+                {effectiveBillingReport.paymentMethodBreakdown.length === 0 ? (
+                  <p className="text-xs text-slate-500 py-6 text-center">
+                    No table session payments recorded yet. Settle a running bill to see gateway metrics.
+                  </p>
+                ) : (
+                  <>
+                    <div className="h-44">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <BarChart data={effectiveBillingReport.paymentMethodBreakdown}>
+                          <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                          <XAxis dataKey="label" tick={{ fontSize: 11 }} />
+                          <YAxis tick={{ fontSize: 11 }} />
+                          <Tooltip formatter={(val) => formatMoney(Number(val || 0), restaurant.currency)} />
+                          <Bar dataKey="amount" name="Collected" fill="#ea580c" radius={[6, 6, 0, 0]} />
+                        </BarChart>
+                      </ResponsiveContainer>
+                    </div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-xs">
+                        <thead className="text-slate-500 border-b border-slate-200 text-left">
+                          <tr>
+                            <th className="py-1.5 font-medium">Method / Gateway</th>
+                            <th className="py-1.5 font-medium text-right">Txns</th>
+                            <th className="py-1.5 font-medium text-right">Tips</th>
+                            <th className="py-1.5 font-medium text-right">Collected</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {effectiveBillingReport.paymentMethodBreakdown.map((m) => (
+                            <tr key={m.method}>
+                              <td className="py-1.5 font-semibold text-slate-900">{m.label}</td>
+                              <td className="py-1.5 text-right font-mono">{m.count}</td>
+                              <td className="py-1.5 text-right font-mono text-slate-500">
+                                {formatMoney(m.tipAmount, restaurant.currency)}
+                              </td>
+                              <td className="py-1.5 text-right font-mono font-bold text-emerald-700">
+                                {formatMoney(m.amount, restaurant.currency)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </>
+                )}
+              </div>
+
+              <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+                <h3 className="text-sm font-bold text-slate-900">Branch-Wise Billing &amp; Open Session Balances</h3>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead className="text-slate-500 border-b border-slate-200 text-left">
+                      <tr>
+                        <th className="py-2 font-medium">Branch</th>
+                        <th className="py-2 font-medium text-right">Sessions</th>
+                        <th className="py-2 font-medium text-right">Total Billed</th>
+                        <th className="py-2 font-medium text-right">Collected</th>
+                        <th className="py-2 font-medium text-right">Open Due</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {effectiveBillingReport.branchBreakdown.map((b) => (
+                        <tr key={b.branchId}>
+                          <td className="py-2 font-semibold text-slate-900">{b.branchName}</td>
+                          <td className="py-2 text-right font-mono">{b.sessions}</td>
+                          <td className="py-2 text-right font-mono">
+                            {formatMoney(b.totalBilled, restaurant.currency)}
+                          </td>
+                          <td className="py-2 text-right font-mono text-emerald-700">
+                            {formatMoney(b.totalCollected, restaurant.currency)}
+                          </td>
+                          <td className="py-2 text-right font-mono font-bold text-orange-700">
+                            {formatMoney(b.openBalance, restaurant.currency)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       )}

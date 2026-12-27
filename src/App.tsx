@@ -18,6 +18,8 @@ import {
   TrendingUp,
   UtensilsCrossed,
   Users,
+  Volume2,
+  VolumeX,
   Wallet,
   X,
 } from 'lucide-react';
@@ -25,6 +27,7 @@ import type {
   AdvancedState,
   AppNotification,
   AuditLogRecord,
+  BillingAnalyticsReport,
   CartItem,
   DeliveryStatus,
   FulfillmentSettings,
@@ -41,13 +44,23 @@ import type {
   Restaurant,
   RestaurantTable,
   ServiceRequestRecord,
+  SettlementLeg,
   SettlementRecord,
+  SplitBillMode,
   StaffTask,
   StockTransfer,
+  TableSession,
   UserRole,
   WasteLog,
   Branch,
 } from './types.ts';
+import {
+  connectRealtimeWs,
+  getSoundMuted,
+  playRealtimeAlertChime,
+  resolveChimeKindForNotification,
+  setSoundMuted as persistSoundMuted,
+} from './lib/realtimeClient.ts';
 import {
   DEFAULT_FULFILLMENT_SETTINGS,
   buildPickupQrPayload,
@@ -182,6 +195,10 @@ export default function App() {
   const [orders, setOrders] = useState<OrderRecord[]>(INITIAL_ORDERS);
   const [serviceRequests, setServiceRequests] = useState<ServiceRequestRecord[]>(INITIAL_SERVICE_REQUESTS);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [tableSessions, setTableSessions] = useState<TableSession[]>([]);
+  const [billingReport, setBillingReport] = useState<BillingAnalyticsReport | null>(null);
+  const [soundMuted, setSoundMutedState] = useState<boolean>(() => getSoundMuted());
+  const [liveAlertToast, setLiveAlertToast] = useState<{ title: string; message: string; eventType: string } | null>(null);
   const [auditLogs, setAuditLogs] = useState<AuditLogRecord[]>(INITIAL_AUDIT_LOGS);
   const [advanced, setAdvanced] = useState<AdvancedState>(() => loadAdvancedState());
 
@@ -758,6 +775,151 @@ export default function App() {
     };
   }, [activeRestaurantId]);
 
+  const upsertTableSession = (sess: TableSession) => {
+    setTableSessions((prev) => {
+      const idx = prev.findIndex((s) => s.id === sess.id);
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = sess;
+        return next;
+      }
+      return [sess, ...prev];
+    });
+    setTables((prev) =>
+      prev.map((t) => {
+        if (t.id !== sess.tableId) return t;
+        if (sess.status === 'closed' || sess.status === 'cancelled') {
+          if (t.activeSessionId && t.activeSessionId !== sess.id) return t;
+          return {
+            ...t,
+            status: 'available',
+            activeSessionId: undefined,
+            activeSessionCode: undefined,
+            activeOrderId: undefined,
+            runningTotal: 0,
+            paidTotal: 0,
+            remainingBalance: 0,
+            roundCount: 0,
+          };
+        }
+        return {
+          ...t,
+          status: 'occupied',
+          activeSessionId: sess.id,
+          activeSessionCode: sess.sessionCode,
+          runningTotal: sess.totalAmount,
+          paidTotal: sess.paidAmount,
+          remainingBalance: sess.remainingBalance,
+          roundCount: sess.roundCount,
+        };
+      }),
+    );
+  };
+
+  const refreshTableSessionsAndBilling = () => {
+    const rId = activeRestaurantId;
+    if (!rId) return;
+    const headers: Record<string, string> = rbacTokenRef.current
+      ? { Authorization: `Bearer ${rbacTokenRef.current}` }
+      : {};
+    fetch(`/api/table-sessions?restaurantId=${encodeURIComponent(rId)}`, { headers })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { sessions?: TableSession[] } | null) => {
+        if (Array.isArray(data?.sessions)) {
+          setTableSessions(data.sessions);
+        }
+      })
+      .catch(() => {});
+    const brQuery = activeBranchId !== 'all' ? `&branchId=${encodeURIComponent(activeBranchId)}` : '';
+    fetch(`/api/analytics/billing?restaurantId=${encodeURIComponent(rId)}${brQuery}`, { headers })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { report?: BillingAnalyticsReport } | null) => {
+        if (data?.report) setBillingReport(data.report);
+      })
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    refreshTableSessionsAndBilling();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeRestaurantId, activeBranchId, rbacToken]);
+
+  // Bidirectional /ws/realtime socket for Table Sessions, Rounds, Partial Payments & Sound Alerts
+  useEffect(() => {
+    let toastTimer: number | null = null;
+    const disconnect = connectRealtimeWs({
+      restaurantId: activeRestaurantId,
+      role,
+      tableId: role === 'customer' ? customerTableId : undefined,
+      onOrderCreated: (incoming) => {
+        setOrders((prev) =>
+          prev.some((o) => o.id === incoming.id) ? prev : [incoming, ...prev],
+        );
+      },
+      onOrderUpdated: (incoming) => {
+        setOrders((prev) =>
+          prev.map((o) => (o.id === incoming.id ? { ...o, ...incoming } : o)),
+        );
+      },
+      onSessionUpdated: (sess) => {
+        upsertTableSession(sess);
+        const brQuery = activeBranchId !== 'all' ? `&branchId=${encodeURIComponent(activeBranchId)}` : '';
+        fetch(`/api/analytics/billing?restaurantId=${encodeURIComponent(activeRestaurantId)}${brQuery}`)
+          .then((r) => (r.ok ? r.json() : null))
+          .then((d: { report?: BillingAnalyticsReport } | null) => {
+            if (d?.report) setBillingReport(d.report);
+          })
+          .catch(() => {});
+      },
+      onTableUpdated: (tbl) => {
+        setTables((prev) => prev.map((t) => (t.id === tbl.id ? { ...t, ...tbl } : t)));
+      },
+      onNotification: (notif) => {
+        let isNewNotif = false;
+        setNotifications((prev) => {
+          if (prev.some((n) => n.dedupeKey === notif.dedupeKey || n.id === notif.id)) {
+            return prev;
+          }
+          isNewNotif = true;
+          return [notif, ...prev].slice(0, 200);
+        });
+        if (!isNewNotif) return;
+        const currentRole = roleRef.current;
+        const matchesRole =
+          notif.targetRole === 'all' ||
+          notif.targetRole === currentRole ||
+          (currentRole === 'owner' && notif.targetRole === 'admin') ||
+          (currentRole === 'manager' && notif.targetRole === 'admin');
+        if (matchesRole) {
+          playRealtimeAlertChime(resolveChimeKindForNotification(notif));
+          setLiveAlertToast({
+            title: notif.title,
+            message: notif.message,
+            eventType: notif.eventType,
+          });
+          if (toastTimer) window.clearTimeout(toastTimer);
+          toastTimer = window.setTimeout(() => setLiveAlertToast(null), 5000);
+        }
+      },
+      onNotificationUpdated: (notif) => {
+        setNotifications((prev) => prev.map((n) => (n.id === notif.id ? notif : n)));
+      },
+    });
+    return () => {
+      if (toastTimer) window.clearTimeout(toastTimer);
+      disconnect();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeRestaurantId, role, customerTableId]);
+
+  const toggleSoundMute = () => {
+    setSoundMutedState((prev) => {
+      const next = !prev;
+      persistSoundMuted(next);
+      return next;
+    });
+  };
+
   const PENDING_ORDERS_STORAGE_KEY = 'dineflow_pending_qr_orders_v1';
 
   const enqueuePendingOrder = (order: OrderRecord) => {
@@ -834,9 +996,16 @@ export default function App() {
           return;
         }
         dequeuePendingOrder(order.id);
-        const body = (await res.json().catch(() => null)) as { order?: OrderRecord; consentToken?: string } | null;
+        const body = (await res.json().catch(() => null)) as {
+          order?: OrderRecord;
+          session?: TableSession;
+          consentToken?: string;
+        } | null;
         if (body?.order) {
           setOrders((prev) => prev.map((o) => (o.id === body.order!.id ? body.order! : o)));
+        }
+        if (body?.session) {
+          upsertTableSession(body.session);
         }
         if (body?.consentToken) {
           window.dispatchEvent(
@@ -878,7 +1047,10 @@ export default function App() {
         if (res.status === 403 || res.status === 409) {
           const err = await res.json().catch(() => ({ error: 'Action blocked by server.' }));
           setSyncMessage(err.error || 'Action denied by server RBAC.');
+          return;
         }
+        const data = (await res.json().catch(() => null)) as { session?: TableSession } | null;
+        if (data?.session) upsertTableSession(data.session);
       })
       .catch(() => {});
   };
@@ -943,6 +1115,9 @@ export default function App() {
           const serverOrder = data.order as OrderRecord;
           setOrders((prev) => prev.map((o) => (o.id === orderId ? { ...o, ...serverOrder } : o)));
           broadcastRef.current?.postMessage({ type: 'order:updated', order: serverOrder });
+        }
+        if (data?.session) {
+          upsertTableSession(data.session as TableSession);
         }
       })
       .catch(() => {
@@ -2033,6 +2208,14 @@ export default function App() {
       : isOnlinePaid
         ? 'accepted'
         : 'new';
+    const activeOpenSession =
+      orderType === 'dine_in'
+        ? tableSessions.find(
+            (s) =>
+              s.tableId === activeCustomerTable.id &&
+              (s.status === 'open' || s.status === 'billing'),
+          )
+        : undefined;
     const newOrder: OrderRecord = {
       id: orderId,
       restaurantId: activeRestaurant.restaurantId,
@@ -2041,6 +2224,9 @@ export default function App() {
       orderType,
       tableId: orderType === 'dine_in' ? activeCustomerTable.id : orderType,
       tableNumber: orderType === 'dine_in' ? activeCustomerTable.tableNumber : isDelivery ? 'DLV' : 'TW',
+      tableSessionId: activeOpenSession?.id,
+      sessionCode: activeOpenSession?.sessionCode,
+      roundNumber: activeOpenSession ? activeOpenSession.roundCount + 1 : orderType === 'dine_in' ? 1 : undefined,
       customerId: customerUid,
       customerName: params.customerName,
       customerPhone: cleanedPhone || undefined,
@@ -2236,6 +2422,135 @@ export default function App() {
       record.orderId,
       `Recorded ${record.settlementStatus} split settlement ${record.receiptRef} (${record.legs.length} payment leg${record.legs.length > 1 ? 's' : ''}).`,
     );
+    refreshTableSessionsAndBilling();
+  };
+
+  const handleOpenTableSession = async (params: {
+    tableId: string;
+    tableNumber: string;
+    branchId?: string;
+    guestName?: string;
+    guestPhone?: string;
+    guestCount?: number;
+    notes?: string;
+  }): Promise<TableSession | null> => {
+    const res = await fetch('/api/table-sessions/open', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(rbacTokenRef.current ? { Authorization: `Bearer ${rbacTokenRef.current}` } : {}),
+      },
+      body: JSON.stringify({
+        restaurantId: activeRestaurant.restaurantId,
+        ...params,
+      }),
+    });
+    const data = (await res.json().catch(() => null)) as { session?: TableSession; error?: string } | null;
+    if (!res.ok || !data?.session) {
+      throw new Error(data?.error || 'Unable to open table session.');
+    }
+    upsertTableSession(data.session);
+    return data.session;
+  };
+
+  const handleRequestSessionBill = async (sessionId: string): Promise<TableSession | null> => {
+    const res = await fetch(`/api/table-sessions/${encodeURIComponent(sessionId)}/request-bill`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ restaurantId: activeRestaurant.restaurantId }),
+    });
+    const data = (await res.json().catch(() => null)) as { session?: TableSession; error?: string } | null;
+    if (!res.ok || !data?.session) {
+      throw new Error(data?.error || 'Unable to request bill.');
+    }
+    upsertTableSession(data.session);
+    return data.session;
+  };
+
+  const handlePayTableSession = async (params: {
+    sessionId: string;
+    splitMode: SplitBillMode;
+    legs: SettlementLeg[];
+    tipAmount?: number;
+    discountAmount?: number;
+    allocatedRoundIds?: string[];
+    allocatedItems?: { roundId?: string; itemName: string; qty: number; amount: number }[];
+    guestCheckout?: boolean;
+    idempotencyKey?: string;
+  }): Promise<{ session: TableSession; receiptRef: string; autoClosed: boolean }> => {
+    const res = await fetch(`/api/table-sessions/${encodeURIComponent(params.sessionId)}/pay`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(rbacTokenRef.current && !params.guestCheckout
+          ? { Authorization: `Bearer ${rbacTokenRef.current}` }
+          : {}),
+      },
+      body: JSON.stringify({
+        restaurantId: activeRestaurant.restaurantId,
+        splitMode: params.splitMode,
+        legs: params.legs,
+        tipAmount: params.tipAmount ?? 0,
+        discountAmount: params.discountAmount ?? 0,
+        allocatedRoundIds: params.allocatedRoundIds,
+        allocatedItems: params.allocatedItems,
+        guestCheckout: params.guestCheckout ?? false,
+        idempotencyKey: params.idempotencyKey,
+      }),
+    });
+    const data = (await res.json().catch(() => null)) as {
+      session?: TableSession;
+      receiptRef?: string;
+      autoClosed?: boolean;
+      updatedOrders?: OrderRecord[];
+      error?: string;
+    } | null;
+    if (!res.ok || !data?.session) {
+      throw new Error(data?.error || 'Unable to process session payment.');
+    }
+    upsertTableSession(data.session);
+    if (Array.isArray(data.updatedOrders) && data.updatedOrders.length > 0) {
+      const updMap = new Map(data.updatedOrders.map((u) => [u.id, u]));
+      setOrders((prev) => prev.map((o) => updMap.get(o.id) || o));
+    }
+    refreshTableSessionsAndBilling();
+    setSyncMessage(
+      data.autoClosed
+        ? `Session ${data.session.sessionCode} settled in full (${data.receiptRef}) & Table ${data.session.tableNumber} auto-closed!`
+        : `Partial payment ${data.receiptRef} recorded · Remaining balance ${data.session.remainingBalance.toFixed(2)} ${data.session.currency}.`,
+    );
+    return {
+      session: data.session,
+      receiptRef: data.receiptRef || `REC-${Date.now()}`,
+      autoClosed: Boolean(data.autoClosed),
+    };
+  };
+
+  const handleCloseTableSession = async (
+    sessionId: string,
+    force = false,
+    reason?: string,
+  ): Promise<TableSession | null> => {
+    const res = await fetch(`/api/table-sessions/${encodeURIComponent(sessionId)}/close`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(rbacTokenRef.current ? { Authorization: `Bearer ${rbacTokenRef.current}` } : {}),
+      },
+      body: JSON.stringify({
+        restaurantId: activeRestaurant.restaurantId,
+        force,
+        reason,
+      }),
+    });
+    const data = (await res.json().catch(() => null)) as { session?: TableSession; error?: string } | null;
+    if (!res.ok || !data?.session) {
+      throw new Error(data?.error || 'Unable to close session.');
+    }
+    upsertTableSession(data.session);
+    refreshTableSessionsAndBilling();
+    setSyncMessage(`Session ${data.session.sessionCode} closed & Table ${data.session.tableNumber} released.`);
+    return data.session;
   };
 
   const handleCreateTable = async (data: {
@@ -2353,6 +2668,25 @@ export default function App() {
         return t;
       }),
     );
+    if (order.tableSessionId && rbacTokenRef.current) {
+      fetch(`/api/table-sessions/${encodeURIComponent(order.tableSessionId)}/transfer`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${rbacTokenRef.current}`,
+        },
+        body: JSON.stringify({
+          restaurantId: activeRestaurant.restaurantId,
+          toTableId: dest.id,
+          toTableNumber: dest.tableNumber,
+        }),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d: { session?: TableSession } | null) => {
+          if (d?.session) upsertTableSession(d.session);
+        })
+        .catch(() => {});
+    }
     pushAudit('order.transferred', 'order', orderId, `Transferred ${order.orderNumber} from ${order.tableNumber} to ${dest.tableNumber}.`);
   };
 
@@ -2498,6 +2832,15 @@ export default function App() {
               <span className="hidden sm:inline text-xs text-slate-500 whitespace-nowrap">
                 Table {activeCustomerTable.tableNumber}
               </span>
+              <button
+                type="button"
+                onClick={toggleSoundMute}
+                title={soundMuted ? 'Unmute alerts' : 'Mute alert sounds'}
+                className="p-1.5 border border-slate-200 rounded-lg text-slate-600 hover:bg-slate-50"
+                aria-label={soundMuted ? 'Unmute alert sounds' : 'Mute alert sounds'}
+              >
+                {soundMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5 text-violet-600" />}
+              </button>
               <PWAInstallButton compact />
               <button
                 type="button"
@@ -2509,6 +2852,19 @@ export default function App() {
             </div>
           </header>
           <OfflineIndicator />
+          {liveAlertToast && (
+            <div className="max-w-6xl mx-auto px-4 sm:px-6 pt-3">
+              <div className="flex items-center justify-between gap-2 bg-violet-900 text-white text-xs px-4 py-2.5 rounded-xl shadow">
+                <span className="truncate">
+                  <strong className="mr-1.5">{liveAlertToast.title}:</strong>
+                  {liveAlertToast.message}
+                </span>
+                <button type="button" onClick={() => setLiveAlertToast(null)} className="text-violet-200 hover:text-white shrink-0">
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
           <main className="p-4 sm:p-6">
             {qrBanner && (
               <div className="max-w-6xl mx-auto mb-4 text-xs font-medium bg-slate-900 text-white px-4 py-2.5 rounded-xl">
@@ -2528,6 +2884,10 @@ export default function App() {
               categories={categories}
               products={customerProducts}
               orders={orders}
+              tableSessions={tableSessions}
+              onOpenTableSession={handleOpenTableSession}
+              onRequestSessionBill={handleRequestSessionBill}
+              onPayTableSession={handlePayTableSession}
               onSwitchTable={setCustomerTableId}
               onSubmitCustomerOrder={handleSubmitCustomerOrder}
               firebaseUser={firebaseUser}
@@ -2745,6 +3105,15 @@ export default function App() {
             </div>
 
             <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+              <button
+                type="button"
+                onClick={toggleSoundMute}
+                title={soundMuted ? 'Sound alerts muted — click to enable' : 'Sound alerts enabled — click to mute'}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium border border-slate-200 bg-white rounded-lg text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+              >
+                {soundMuted ? <VolumeX className="w-3.5 h-3.5 text-slate-400" /> : <Volume2 className="w-3.5 h-3.5 text-emerald-600" />}
+                <span className="hidden md:inline">{soundMuted ? 'Muted' : 'Alerts On'}</span>
+              </button>
               <PWAInstallButton compact />
               {openRequestsCount > 0 && (
                 <button
@@ -2799,6 +3168,21 @@ export default function App() {
             </div>
           </header>
 
+          {liveAlertToast && (
+            <div className="mx-4 sm:mx-6 mt-3 flex items-center justify-between gap-2 text-xs bg-violet-900 text-white px-4 py-2.5 rounded-lg shadow">
+              <span className="flex items-center gap-2 min-w-0">
+                <Bell className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                <span className="truncate">
+                  <strong className="mr-1.5">{liveAlertToast.title}:</strong>
+                  {liveAlertToast.message}
+                </span>
+              </span>
+              <button type="button" onClick={() => setLiveAlertToast(null)} className="text-violet-200 hover:text-white shrink-0">
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {syncMessage && (
             <div className="mx-4 sm:mx-6 mt-4 flex items-center justify-between text-xs bg-slate-900 text-white px-4 py-2.5 rounded-lg">
               <span>{syncMessage}</span>
@@ -2843,10 +3227,12 @@ export default function App() {
                 orders={filteredOrders}
                 products={effectiveProducts}
                 auditLogs={auditLogs}
+                tableSessions={tableSessions}
                 onAdvanceStatus={handleAdvanceStatus}
                 onCancelOrder={handleCancelOrder}
                 onAddItemToOrder={handleAddItemToOrder}
                 onPrintKot={setKotOrder}
+                onOpenSettlement={() => setActiveNav('settlement')}
                 onUpdateDeliveryStatus={(orderId, nextStatus, assignedDriver) =>
                   handleUpdateDeliveryStatus(
                     orderId,
@@ -2866,6 +3252,7 @@ export default function App() {
                 orders={filteredOrders.filter((o) => isOrderVisibleToKitchen(o))}
                 products={effectiveProducts}
                 tables={filteredTables}
+                tableSessions={tableSessions}
                 ingredients={advanced.ingredients}
                 staffNames={INITIAL_STAFF.map((s) => s.name)}
                 onApproveOrderWithEta={handleApproveOrderWithEta}
@@ -2893,6 +3280,10 @@ export default function App() {
                 activeBranchId={activeBranchId}
                 tables={filteredTables}
                 orders={filteredOrders}
+                tableSessions={tableSessions}
+                onOpenTableSession={handleOpenTableSession}
+                onCloseTableSession={handleCloseTableSession}
+                onOpenSettlementForSession={() => setActiveNav('settlement')}
                 onCreateTable={handleCreateTable}
                 onUpdateTable={handleUpdateTable}
                 onMergeTables={handleMergeTables}
@@ -2931,6 +3322,7 @@ export default function App() {
                   return filteredTables.filter((t) => ba.assignedTables.includes(t.tableNumber));
                 })()}
                 orders={filteredOrders}
+                tableSessions={tableSessions}
                 products={effectiveProducts}
                 serviceRequests={filteredServiceRequests}
                 notifications={notifications}
@@ -2964,9 +3356,12 @@ export default function App() {
               <SettlementView
                 restaurant={activeRestaurant}
                 orders={filteredOrders}
+                tableSessions={tableSessions}
                 advanced={advanced}
                 authToken={rbacToken}
                 onRecordSettlement={handleRecordSettlement}
+                onPayTableSession={handlePayTableSession}
+                onCloseTableSession={handleCloseTableSession}
               />
             )}
             {!isCurrentNavDenied && activeNav === 'inventory' && (
@@ -3153,6 +3548,8 @@ export default function App() {
                 branches={branches}
                 activeBranchId={activeBranchId}
                 orders={filteredOrders}
+                tableSessions={tableSessions}
+                billingReport={billingReport}
                 products={effectiveProducts}
                 advanced={advanced}
                 onAutoScheduleShifts={() => {
@@ -3342,6 +3739,10 @@ export default function App() {
                 categories={categories}
                 products={customerProducts}
                 orders={orders}
+                tableSessions={tableSessions}
+                onOpenTableSession={handleOpenTableSession}
+                onRequestSessionBill={handleRequestSessionBill}
+                onPayTableSession={handlePayTableSession}
                 onSwitchTable={setCustomerTableId}
                 onSubmitCustomerOrder={handleSubmitCustomerOrder}
                 firebaseUser={firebaseUser}

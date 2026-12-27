@@ -10,8 +10,13 @@ import {
 } from 'recharts';
 import {
   Activity,
+  Bot,
   Briefcase,
+  FileAudio,
+  Globe,
   MessageSquare,
+  Radio,
+  Scale,
   Send,
   Share2,
   Shield,
@@ -31,6 +36,13 @@ import {
   buildExecutiveBrief,
   KITCHEN_STATION_LABEL,
 } from '../lib/restaurantIntelligence.ts';
+import {
+  DecisionScorerTab,
+  LiveVoiceTranslateTab,
+  MultiTurnChatTab,
+  SearchAndMapsTab,
+  TranscribeStudioTab,
+} from './GeminiCapabilitiesTabs.tsx';
 
 interface AiStudioViewProps {
   restaurant: Restaurant;
@@ -92,7 +104,21 @@ export function AiStudioView({
   userRole = 'manager',
   onAddReview,
 }: AiStudioViewProps) {
-  const [tab, setTab] = useState<'manager' | 'assistant' | 'forecast' | 'menu' | 'sentiment' | 'marketing' | 'staff' | 'agents'>('manager');
+  const [tab, setTab] = useState<
+    | 'manager'
+    | 'chat'
+    | 'grounding'
+    | 'decisions'
+    | 'live'
+    | 'transcribe'
+    | 'assistant'
+    | 'forecast'
+    | 'menu'
+    | 'sentiment'
+    | 'marketing'
+    | 'staff'
+    | 'agents'
+  >('manager');
   const [agentLogs, setAgentLogs] = useState<{
     id: string;
     agentKey: string;
@@ -333,7 +359,12 @@ export function AiStudioView({
       <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg overflow-x-auto">
         {[
           { key: 'manager', label: 'Manager Brief', icon: Briefcase },
-          { key: 'assistant', label: 'AI Assistant', icon: MessageSquare },
+          { key: 'chat', label: 'Gemini Chat', icon: Bot },
+          { key: 'grounding', label: 'Search & Maps', icon: Globe },
+          { key: 'decisions', label: 'Decision Scorer', icon: Scale },
+          { key: 'live', label: 'Live Voice & Translate', icon: Radio },
+          { key: 'transcribe', label: 'Transcribe Audio', icon: FileAudio },
+          { key: 'assistant', label: 'Quick Q&A', icon: MessageSquare },
           { key: 'forecast', label: 'Sales & Demand', icon: TrendingUp },
           { key: 'menu', label: 'Menu Optimizer', icon: Utensils },
           { key: 'sentiment', label: 'Sentiment', icon: Sparkles },
@@ -366,6 +397,44 @@ export function AiStudioView({
           {errorMsg}
         </div>
       )}
+
+      {tab === 'chat' && (
+        <MultiTurnChatTab
+          restaurant={restaurant}
+          orders={orders}
+          advanced={advanced}
+          metricsSummary={JSON.stringify(metricsContext)}
+        />
+      )}
+
+      {tab === 'grounding' && (
+        <SearchAndMapsTab
+          restaurant={restaurant}
+          orders={orders}
+          advanced={advanced}
+          metricsSummary={JSON.stringify(metricsContext)}
+        />
+      )}
+
+      {tab === 'decisions' && (
+        <DecisionScorerTab
+          restaurant={restaurant}
+          orders={orders}
+          advanced={advanced}
+          metricsSummary={JSON.stringify(metricsContext)}
+        />
+      )}
+
+      {tab === 'live' && (
+        <LiveVoiceTranslateTab
+          restaurant={restaurant}
+          orders={orders}
+          advanced={advanced}
+          metricsSummary={JSON.stringify(metricsContext)}
+        />
+      )}
+
+      {tab === 'transcribe' && <TranscribeStudioTab />}
 
       {/* TAB 0: Centralized AI Restaurant Manager Brief */}
       {tab === 'manager' && (

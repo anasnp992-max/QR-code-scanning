@@ -21,6 +21,7 @@ import type {
   Restaurant,
   RestaurantTable,
   ServiceRequestRecord,
+  TableSession,
 } from '../types.ts';
 import { formatCountdown, formatMoney, ORDER_STATUS_META, TABLE_STATUS_META } from '../lib/format.ts';
 
@@ -28,6 +29,7 @@ interface WaiterViewProps {
   restaurant: Restaurant;
   tables: RestaurantTable[];
   orders: OrderRecord[];
+  tableSessions?: TableSession[];
   products: MenuProduct[];
   serviceRequests: ServiceRequestRecord[];
   notifications?: AppNotification[];
@@ -93,6 +95,7 @@ export function WaiterView({
   restaurant,
   tables,
   orders,
+  tableSessions = [],
   products,
   serviceRequests,
   notifications = [],
@@ -123,6 +126,7 @@ export function WaiterView({
   const [forwardingId, setForwardingId] = useState<string | null>(null);
   const [bannerAlert, setBannerAlert] = useState('');
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const manualFormRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const t = window.setInterval(() => setNowMs(Date.now()), 1000);
@@ -385,9 +389,17 @@ export function WaiterView({
                 >
                   <div className="flex items-start justify-between gap-3">
                     <div>
-                      <p className="text-base font-bold text-slate-900 font-mono">
-                        Table {order.tableNumber} · {order.orderNumber}
-                      </p>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <p className="text-base font-bold text-slate-900 font-mono">
+                          Table {order.tableNumber} · {order.orderNumber}
+                        </p>
+                        {(order.roundNumber || order.sessionCode) && (
+                          <span className="rounded px-1.5 py-0.5 text-[10px] font-bold font-mono bg-orange-100 text-orange-800 border border-orange-200">
+                            {order.roundNumber ? `Round ${order.roundNumber}` : 'Session'}
+                            {order.sessionCode ? ` · ${order.sessionCode}` : ''}
+                          </span>
+                        )}
+                      </div>
                       <p className="text-xs text-slate-600 mt-0.5">
                         {order.customerName}
                         {order.customerPhone ? ` · ${order.customerPhone}` : ''}
@@ -522,9 +534,17 @@ export function WaiterView({
                 <div key={order.id} className="border border-indigo-200 bg-indigo-50/40 rounded-xl p-4 space-y-3">
                   <div className="flex items-start justify-between gap-2">
                     <div>
-                      <p className="text-base font-bold text-slate-900 font-mono">
-                        Table {order.tableNumber} · {order.orderNumber}
-                      </p>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <p className="text-base font-bold text-slate-900 font-mono">
+                          Table {order.tableNumber} · {order.orderNumber}
+                        </p>
+                        {(order.roundNumber || order.sessionCode) && (
+                          <span className="rounded px-1.5 py-0.5 text-[10px] font-bold font-mono bg-orange-100 text-orange-800 border border-orange-200">
+                            {order.roundNumber ? `Round ${order.roundNumber}` : 'Session'}
+                            {order.sessionCode ? ` · ${order.sessionCode}` : ''}
+                          </span>
+                        )}
+                      </div>
                       <p className="text-xs text-slate-600">
                         Accepted by {order.acceptedByWaiterName || actorLabel}
                         {order.acceptedByWaiterAt ? ` at ${formatTime(order.acceptedByWaiterAt)}` : ''}
@@ -590,10 +610,17 @@ export function WaiterView({
                   className="bg-white border border-emerald-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
                 >
                   <div>
-                    <p className="text-base font-bold text-emerald-950 font-mono">
-                      Table {order.tableNumber} · {order.orderNumber}
-                      {order.kitchenTicketId ? ` · ${order.kitchenTicketId}` : ''}
-                    </p>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <p className="text-base font-bold text-emerald-950 font-mono">
+                        Table {order.tableNumber} · {order.orderNumber}
+                        {order.kitchenTicketId ? ` · ${order.kitchenTicketId}` : ''}
+                      </p>
+                      {order.roundNumber && (
+                        <span className="rounded px-1.5 py-0.5 text-[10px] font-bold font-mono bg-orange-100 text-orange-800">
+                          Round {order.roundNumber}
+                        </span>
+                      )}
+                    </div>
                     <p className="text-sm text-slate-700 mt-0.5">
                       {order.items.map((i) => `${i.quantity}× ${i.name}`).join(', ')}
                     </p>
@@ -684,6 +711,7 @@ export function WaiterView({
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-mono font-bold text-sm text-slate-900">
                       Table {order.tableNumber} · {order.orderNumber}
+                      {order.roundNumber ? ` · R${order.roundNumber}` : ''}
                     </span>
                     <span className={`text-[11px] font-semibold ${ORDER_STATUS_META[order.status].colorClass}`}>
                       {ORDER_STATUS_META[order.status].label}
@@ -820,27 +848,63 @@ export function WaiterView({
           <div className="grid grid-cols-2 gap-3">
             {visibleTables.map((t) => {
               const meta = TABLE_STATUS_META[t.status];
+              const sess = tableSessions.find(
+                (s) =>
+                  (s.tableId === t.id || s.id === t.activeSessionId) &&
+                  (s.status === 'open' || s.status === 'billing'),
+              );
               return (
-                <button
+                <div
                   key={t.id}
-                  type="button"
                   onClick={() => setSelectedTableId(t.id)}
-                  className={`text-left border rounded-xl p-3 transition-colors ${meta.surfaceClass} ${
+                  className={`text-left border rounded-xl p-3 transition-colors cursor-pointer space-y-1.5 ${meta.surfaceClass} ${
                     selectedTableId === t.id ? 'ring-2 ring-violet-500' : ''
                   }`}
                 >
-                  <div className="font-mono font-bold text-slate-900">{t.tableNumber}</div>
-                  <div className={`text-xs font-semibold ${meta.textClass}`}>{meta.label}</div>
-                  <div className="text-[11px] text-slate-500 mt-0.5">
-                    {t.assignedWaiterName || 'Unassigned'}
+                  <div className="flex items-center justify-between gap-1">
+                    <div className="font-mono font-bold text-slate-900">{t.tableNumber}</div>
+                    {sess && (
+                      <span
+                        className={`text-[10px] font-bold px-1.5 py-0.5 rounded font-mono ${
+                          sess.status === 'billing'
+                            ? 'bg-amber-100 text-amber-800'
+                            : 'bg-orange-100 text-orange-800'
+                        }`}
+                      >
+                        {sess.status === 'billing' ? 'BILL REQ' : `${sess.roundCount}R`}
+                      </span>
+                    )}
                   </div>
-                </button>
+                  <div className={`text-xs font-semibold ${meta.textClass}`}>{meta.label}</div>
+                  {sess ? (
+                    <div className="text-[11px] font-mono text-slate-700">
+                      Due {formatMoney(sess.remainingBalance, restaurant.currency)}
+                    </div>
+                  ) : (
+                    <div className="text-[11px] text-slate-500">
+                      {t.assignedWaiterName || 'Unassigned'}
+                    </div>
+                  )}
+                  {(t.status === 'occupied' || sess) && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSelectedTableId(t.id);
+                        manualFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                      }}
+                      className="w-full py-1 text-[11px] font-semibold bg-white border border-slate-200 rounded-md text-violet-700 hover:bg-violet-50"
+                    >
+                      + Add Round {sess ? sess.roundCount + 1 : 2}
+                    </button>
+                  )}
+                </div>
               );
             })}
           </div>
         </div>
 
-        <div className="xl:col-span-2 bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+        <div ref={manualFormRef} className="xl:col-span-2 bg-white border border-slate-200 rounded-xl p-5 space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 border-b border-slate-100 pb-3">
             <div>
               <h2 className="text-base font-semibold text-slate-900">Take Manual Table Order</h2>

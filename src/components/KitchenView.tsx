@@ -8,6 +8,7 @@ import {
   ChefHat,
   Clock,
   Edit3,
+  Layers,
   Minus,
   PackageCheck,
   Pause,
@@ -29,6 +30,7 @@ import type {
   OrderStatus,
   OrderType,
   RestaurantTable,
+  TableSession,
 } from '../types.ts';
 import { formatCountdown, formatElapsed, ORDER_STATUS_META } from '../lib/format.ts';
 import {
@@ -64,6 +66,7 @@ interface KitchenViewProps {
   orders: OrderRecord[];
   products: MenuProduct[];
   tables?: RestaurantTable[];
+  tableSessions?: TableSession[];
   ingredients?: Ingredient[];
   staffNames?: string[];
   onApproveOrderWithEta: (orderId: string, prepMinutes: number, actorName: string) => void;
@@ -135,6 +138,7 @@ export function KitchenView({
   orders,
   products,
   tables = [],
+  tableSessions = [],
   ingredients = [],
   staffNames = DEFAULT_STAFF,
   onApproveOrderWithEta,
@@ -154,7 +158,7 @@ export function KitchenView({
   onChangePriority,
   onUpdateDeliveryStatus,
 }: KitchenViewProps) {
-  const [viewMode, setViewMode] = useState<'board' | 'manager' | 'delivery'>('board');
+  const [viewMode, setViewMode] = useState<'board' | 'rounds' | 'manager' | 'delivery'>('board');
   const [stationFilter, setStationFilter] = useState<'all' | KitchenStation>('all');
   const [orderTypeFilter, setOrderTypeFilter] = useState<'all' | OrderType>('all');
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -436,6 +440,12 @@ export function KitchenView({
               <span className="text-sm font-bold text-white font-mono tabular-nums">
                 {order.orderType === 'delivery' ? 'DLV' : order.orderType === 'takeaway' ? 'TW' : `T-${order.tableNumber}`}
               </span>
+              {(!order.orderType || order.orderType === 'dine_in') && (order.roundNumber || order.sessionCode) && (
+                <span className="rounded px-1.5 py-0.5 text-[10px] font-bold font-mono bg-orange-500/20 text-orange-200 border border-orange-400/40">
+                  {order.roundNumber ? `Round ${order.roundNumber}` : 'Session'}
+                  {order.sessionCode ? ` · ${order.sessionCode}` : ''}
+                </span>
+              )}
               <span className="text-slate-600">·</span>
               <span className="text-xs font-mono text-slate-300">{order.orderNumber}</span>
               {priLabel && (
@@ -1120,6 +1130,7 @@ export function KitchenView({
         <div className="flex items-center gap-1 p-1 bg-slate-900 rounded-lg border border-slate-800 overflow-x-auto max-w-full">
           {[
             { key: 'board', label: 'Live Board' },
+            { key: 'rounds', label: `By Session (Rounds)` },
             { key: 'manager', label: 'Manager Control & Stations' },
             { key: 'delivery', label: `Delivery Protection (${deliveryOrders.length})` },
           ].map((tab) => (
@@ -1274,6 +1285,97 @@ export function KitchenView({
           )}
         </>
       )}
+
+      {/* VIEW 1B: ROUND-BY-SESSION KDS */}
+      {viewMode === 'rounds' && (() => {
+        const activeDineIn = scopedOrders.filter(
+          (o) => (!o.orderType || o.orderType === 'dine_in') && !['completed', 'cancelled'].includes(o.status),
+        );
+        const groups = new Map<string, { session?: TableSession; tableNumber: string; tickets: OrderRecord[] }>();
+        for (const o of activeDineIn) {
+          const sess = tableSessions.find(
+            (s) =>
+              (o.tableSessionId && s.id === o.tableSessionId) ||
+              (s.tableId === o.tableId && (s.status === 'open' || s.status === 'billing')),
+          );
+          const groupKey = sess ? sess.id : `table:${o.tableId || o.tableNumber}`;
+          const existing = groups.get(groupKey);
+          if (existing) {
+            existing.tickets.push(o);
+          } else {
+            groups.set(groupKey, {
+              session: sess,
+              tableNumber: sess?.tableNumber || o.tableNumber,
+              tickets: [o],
+            });
+          }
+        }
+        const sessionGroups = Array.from(groups.values()).sort((a, b) =>
+          a.tableNumber.localeCompare(b.tableNumber),
+        );
+
+        const colForOrder = (o: OrderRecord) => {
+          if (o.status === 'sent_to_kitchen' || o.status === 'new') return 'new';
+          if (o.status === 'ready') return 'ready';
+          if (o.status === 'on_hold') return 'on_hold';
+          if (isOrderDelayed(o)) return 'delayed';
+          if (o.status === 'preparing' || o.status === 'partially_ready') return 'preparing';
+          return 'accepted';
+        };
+
+        return sessionGroups.length === 0 ? (
+          <div className="bg-slate-900/70 border border-slate-800 rounded-lg p-10 text-center space-y-2">
+            <Layers className="w-7 h-7 text-slate-500 mx-auto" />
+            <p className="text-sm font-medium text-slate-200">No active table sessions in kitchen queue</p>
+            <p className="text-xs text-slate-400">
+              Multi-round Dine-In orders grouped by table session appear here automatically.
+            </p>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            {sessionGroups.map((grp) => {
+              const sortedRounds = [...grp.tickets].sort(
+                (a, b) => (a.roundNumber || 1) - (b.roundNumber || 1) || a.createdAtMs - b.createdAtMs,
+              );
+              return (
+                <div
+                  key={grp.session?.id || grp.tableNumber}
+                  className="bg-slate-900/75 border border-slate-800 rounded-xl p-4 space-y-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-bold text-white font-mono">
+                        Table {grp.tableNumber}
+                      </span>
+                      {grp.session && (
+                        <span className="rounded px-2 py-0.5 text-[11px] font-bold font-mono bg-orange-500/20 text-orange-200 border border-orange-400/40">
+                          Session {grp.session.sessionCode}
+                        </span>
+                      )}
+                      <span className="text-xs text-slate-400">
+                        {sortedRounds.length} active {sortedRounds.length === 1 ? 'round' : 'rounds'}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {sortedRounds.map((t, idx) => (
+                        <span
+                          key={t.id}
+                          className="rounded px-2 py-0.5 text-[10px] font-mono bg-slate-800 text-slate-200 border border-slate-700"
+                        >
+                          R{t.roundNumber || idx + 1}: {ORDER_STATUS_META[t.status]?.label || t.status}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+                    {sortedRounds.map((t) => renderTicket(t, colForOrder(t)))}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        );
+      })()}
 
       {/* VIEW 2: KITCHEN MANAGER CONTROL PANEL & STATION QUEUES */}
       {viewMode === 'manager' && (
